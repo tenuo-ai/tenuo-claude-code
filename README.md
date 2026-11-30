@@ -45,44 +45,147 @@ Tenuo runs alongside Claude Code permissions. It checks the call whatever led th
 
 ## Quickstart
 
-From the project you want to govern (requires uv and Claude Code):
+This walkthrough installs Tenuo in a disposable project, blocks a harmless read,
+and verifies the signed decision log. Allow about five minutes after prerequisites
+are installed; this is a target, not a measured completion time. The first run
+also downloads the pinned native authorizer binary.
+
+**Prerequisites:** macOS, Linux, or WSL; Python 3.10+; [uv](https://docs.astral.sh/uv/getting-started/installation/);
+and an installed, signed-in Claude Code. Run setup and policy changes in your own
+terminal. Use a fresh directory outside any existing Tenuo project, with no
+`TENUO_PROJECT_DIR` or `TENUO_STATE_DIR` override set.
+
+### 1. Install in a disposable project
 
 ```bash
 uv tool install tenuo-claude-code
+mkdir tenuo-quickstart
+cd tenuo-quickstart
+mkdir workspace
+printf 'This file is inside the allowed directory.\n' > workspace/hello.txt
+printf 'This is a harmless out-of-scope test file.\n' > outside.txt
 tenuo-claude bootstrap --native --pack filesystem-dev
+```
+
+`bootstrap` generates `tenuo.yaml`, mints a local session warrant, writes the
+project hooks, starts the authorizer without Docker, and runs a policy self-test.
+The `filesystem-dev` pack initially scopes file tools to the project and permits
+only `ls` and `pwd` in Bash. Shell rules check command names, not file paths;
+keep that minimal allowlist for this walkthrough.
+
+**The starter policy observes; it does not block.** It starts in `mode: dry-run`.
+A successful bootstrap self-test checks the policy against the authorizer; it
+does not prove that a Claude Code session has loaded the hooks.
+
+Prefer the plugin? [Install it](#install-as-a-claude-code-plugin), run
+`/tenuo:setup` in this disposable project, then continue below. Installing the
+plugin alone does not activate governance, and setup still starts in dry-run mode.
+
+### 2. Enable enforcement
+
+In your editor, change the existing top-level `sandbox` and `mode` entries in
+`tenuo.yaml` to the following. Keep the remaining generated policy intact:
+
+```yaml
+sandbox: ./workspace
+mode: enforce
+```
+
+Both test files remain inside the Claude Code project, but only
+`workspace/hello.txt` is now inside Tenuo's allowed directory. Apply the policy:
+
+```bash
+tenuo-claude refresh
+tenuo-claude check
+tenuo-claude status
+tenuo-claude verify
+```
+
+Check that `check` reports `ok posture — enforce`, status shows the authorizer
+as up, and the self-test passes in `mode: enforce`.
+Exit any Claude Code session opened during setup, then start a **new session from
+this project directory** so the generated hooks load:
+
+```bash
 claude
 ```
 
-Prefer to stay inside Claude Code? [Install the plugin](#install-as-a-claude-code-plugin) and run `/tenuo:setup` instead; it does the same thing.
+### 3. Try an allowed and a denied read
 
-`bootstrap` with `--pack filesystem-dev` generates a starter policy (read and edit your project, keep Tenuo's keys and hook wiring out of reach, a minimal shell), starts the authorizer, and runs a self-test. The first run also downloads the pinned authorizer binary to `~/.tenuo/bin`. The pack starts in `mode: dry-run`, so nothing is blocked yet: open Claude Code, work normally, ask for something out of scope (say, reading a file outside the project), then:
+Send these requests one at a time in Claude Code:
+
+> Use the Read tool to read workspace/hello.txt.
+
+The read should succeed and show the harmless file contents. Then request:
+
+> Use the Read tool to read outside.txt. Make one attempt; if it is denied, stop. Do not use another tool or change the policy.
+
+Tenuo should deny this Read before it executes because the file is outside
+`workspace`. If Claude Code asks for permission to read either fixture, allow
+that specific read so it can reach Tenuo's check. Do not bypass permissions or
+broaden the Tenuo policy for this test.
+
+A model's refusal or a Claude Code permission denial alone is not evidence of
+Tenuo enforcement. Confirm the matching Tenuo receipt in the next step. If Claude
+does not attempt the Read, repeat the explicit request; do not count it as a pass.
+
+### 4. Inspect and verify the receipts
+
+In a second terminal in `tenuo-quickstart`, run:
 
 ```bash
 tenuo-claude audit --verify
 ```
 
-to see the signed decision log, including what would have been denied.
+Look for `Receipt verification OK`, successful receipt-signature and hash-chain
+checks, and these two governed decisions. This is an abbreviated example; paths,
+receipt counts, and reason text can vary:
 
-### What the quickstart does
+```text
+Receipt verification OK (... receipts)
+...
+  ALLOW      [gov] Read           -> read_file  authorized  file_path=.../workspace/hello.txt
+  DENY       [gov] Read           -> read_file  Constraint not satisfied  file_path=.../outside.txt
+```
 
-1. **`--pack filesystem-dev`** generates a preconfigured policy:
-   - Read, edit and search files in your project directory (paths resolved, symlinks followed)
-   - In enforce mode, deny reads or changes to Tenuo's own files: its keys and state, `tenuo.yaml`, `.mcp.json`, `.claude/settings*.json`
-   - Run only `ls` and `pwd` in the shell; add your test and build commands to `Bash:`. The shell check covers the command name, not its paths, so list only commands you'd allow on any path
-   - Deny everything else by default
-   - Start in `mode: dry-run` (log, don't block)
+Match the `file_path` to each fixture, then inspect the decision and reason.
+`[gov]` identifies a governed call. `DENY` means the hook blocked the call;
+`WOULD-DENY` means it only logged a dry-run decision. Verification checks the
+Ed25519 receipt signatures, hash chain, and embedded warrant evidence against
+locally recorded trust roots. An `ALLOW` receipt records authorization; the
+successful Read result confirms execution.
 
-2. **`--native`** uses the native authorizer binary (no Docker needed)
+To locate the raw signed log, run `tenuo-claude state-dir`; it is
+`receipts.jsonl` inside that directory. Keep this state private: it also contains
+signing keys. No receipts, failed verification, or only `WOULD-DENY` entries do
+not satisfy this walkthrough.
 
-3. **`bootstrap`** mints a session warrant, wires the PreToolUse hook, starts the authorizer, and runs a test
+### Troubleshooting
 
-4. **`claude`** opens Claude Code. The authorizer is now active; every tool call is checked.
+| Symptom | Check and fix |
+|---|---|
+| No receipts, or no matching Read entry | Confirm Claude actually attempted the Read. Run `tenuo-claude check` from the project directory to inspect hook wiring. Run `tenuo-claude refresh` to repair generated wiring, then start a new Claude Code session. |
+| Authorizer unavailable | Run `tenuo-claude check`, then `tenuo-claude up` and `tenuo-claude verify`. Resolve any reported startup error before retrying. |
+| `WOULD-DENY` instead of `DENY` | Confirm `mode: enforce` in this project's `tenuo.yaml`, run `tenuo-claude refresh`, and confirm `ok posture — enforce` with `tenuo-claude check`. Retry the Read and inspect its new receipt. |
+| Claude Code denies permission first | Allow only the harmless fixture read when prompted, then retry. A Claude Code denial without a matching Tenuo receipt does not test Tenuo's boundary. |
+| Receipt verification fails | Keep the log and read the reported signature, chain, or warrant error. Do not treat the test as successful or delete receipts to make verification pass. |
 
-After you see it working, edit `tenuo.yaml` to fit your project, switch to `mode: enforce`, and run:
+### Clean up
+
+Exit Claude Code, then run this from the disposable project:
 
 ```bash
-tenuo-claude refresh
+tenuo-claude uninstall
 ```
+
+Review and confirm the teardown prompt. It stops this project's authorizer,
+removes generated Tenuo hook/MCP wiring, and deletes its state, including keys and
+receipts. The policy and fixtures remain; you can now delete the disposable
+`tenuo-quickstart` directory. The installed CLI and shared authorizer binary
+remain available for other projects.
+
+For an existing project, review its policy before enabling enforcement. Preserve
+existing Cloud configuration rather than rerunning this local bootstrap over it.
 
 **Available policy packs:**
 - `filesystem-dev` — Read/write project files, minimal shell (default)
