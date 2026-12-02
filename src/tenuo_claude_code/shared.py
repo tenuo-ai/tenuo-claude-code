@@ -20,22 +20,42 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-STORE = Path(os.environ.get("TENUO_SHARED_HOME", Path.home() / ".tenuo" / "shared"))
-WARRANT_CACHE_SECONDS = 5
+STORE = Path(os.environ.get("TENUO_SHARED_HOME", Path.home() / ".tenuo" / "shared")).expanduser().resolve()
 
 
 class SharedError(Exception):
     """A problem to show the user as is."""
+
+
+@contextmanager
+def mutation_lock(identity: str):
+    """Serialize CLI mutations without ever overwriting a live holder key."""
+    import fcntl
+
+    path = STORE / ".locks" / hashlib.sha256(identity.encode()).hexdigest()
+    _private_dirs(path)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SharedError("Another command is updating this access. Wait for it to finish and retry.") from None
+        yield
+    finally:
+        os.close(fd)
 
 
 # --- storage ------------------------------------------------------------------------
@@ -84,6 +104,7 @@ def _load_key(folder: Path, create: bool = False):
 
 
 def load(name: str) -> dict:
+    validate_name(name)
     try:
         return json.loads((STORE / name / "server.json").read_text())
     except FileNotFoundError:
@@ -92,7 +113,13 @@ def load(name: str) -> dict:
 
 
 def save(name: str, state: dict) -> None:
+    validate_name(name)
     _write_private(STORE / name / "server.json", json.dumps(state, indent=2).encode())
+
+
+def validate_name(name: str) -> None:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,127}", name):
+        raise SharedError("Invalid shared server name. Use a name from `shared list`.")
 
 
 def names() -> list[str]:
@@ -102,11 +129,15 @@ def names() -> list[str]:
 
 
 # --- talking to the owner's server ----------------------------------------------------
-def parse_link(link: str) -> tuple[str, str]:
+def parse_link(link: str, allow_insecure_http: bool = False) -> tuple[str, str]:
     parts = urlsplit(link.strip().strip("'\""))
-    if parts.scheme not in ("http", "https") or not parts.netloc or not parts.fragment:
+    if (parts.scheme not in ("http", "https") or not parts.hostname or not parts.fragment
+            or parts.username or parts.password or parts.path not in ("", "/") or parts.query):
         raise SharedError("That doesn't look like a whole invitation link. It starts with http "
                           "and ends with #HG-…; paste all of it, in quotes.")
+    if parts.scheme == "http" and not allow_insecure_http:
+        raise SharedError("Pairing requires HTTPS. For a trusted private network or local development only, "
+                          "pass --allow-insecure-http; it cannot authenticate the owner or protect tool data.")
     return f"{parts.scheme}://{parts.netloc}", parts.fragment
 
 
@@ -124,26 +155,42 @@ def _http(method: str, url: str, **kw):
 def fetch(server: str, holder: str) -> dict:
     r = _http("GET", f"{server}/tenuo/warrant", params={"holder": holder})
     try:
-        return r.json()
+        body = r.json()
     except ValueError:
         raise SharedError(f"{urlsplit(server).netloc} didn't answer like a shared server.") from None
+    statuses = {200: {"approved"}, 202: {"pending"}, 404: {"unknown"}, 410: {"ended", "declined"}}
+    if not isinstance(body, dict) or body.get("status") not in statuses.get(r.status_code, set()):
+        raise SharedError("The shared server returned an invalid response. Access is unavailable.")
+    if body["status"] == "approved" and not all(isinstance(body.get(k), str) and body[k]
+                                               for k in ("issuer", "warrant")):
+        raise SharedError("The shared server returned an incomplete grant.")
+    return body
 
 
 def suggest_name(server: str, offered: str | None) -> str:
-    base = offered or urlsplit(server).hostname or "shared"
-    name = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-") or "shared"
-    taken, candidate, n = set(names()), name, 2
+    base = offered if isinstance(offered, str) and offered else urlsplit(server).hostname or "shared"
+    name = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")[:100] or "shared"
+    taken = {p.name for p in STORE.iterdir()} if STORE.exists() else set()
+    candidate, n = name, 2
     while candidate in taken:
         candidate, n = f"{name}-{n}", n + 1
     return candidate
 
 
-def pair(link: str, person: str, agent: str, out=print) -> tuple[str, dict]:
+def pending_id(server: str, code: str) -> str:
+    return hashlib.sha256(f"{server}\n{code}".encode()).hexdigest()
+
+
+def pair(link: str, person: str, agent: str, out=print, *, allow_insecure_http=False) -> tuple[str, dict]:
     """Send this machine's new public key with the invitation code. Returns (folder name, state)."""
-    server, code = parse_link(link)
-    pending = STORE / ".pending" / hashlib.sha256(code.encode()).hexdigest()[:12]
+    server, code = parse_link(link, allow_insecure_http)
+    pending = STORE / ".pending" / pending_id(server, code)
     key = _load_key(pending, create=True)
     holder = _b64(key.public_key_bytes())
+    state = {"server": server, "holder": holder, "pending": pending.name,
+             "allow_insecure_http": allow_insecure_http}
+    # Persist before the request: a lost response may still have consumed the code.
+    _write_private(pending / "state.json", json.dumps(state).encode())
     out(f"✓ Created a key for this computer (fingerprint {fingerprint(key.public_key_bytes())})")
     r = _http("POST", f"{server}/tenuo/pair",
               json={"code": code, "public_key": holder, "person": person, "agent": agent})
@@ -154,11 +201,11 @@ def pair(link: str, person: str, agent: str, out=print) -> tuple[str, dict]:
             message = None
         raise SharedError(message or f"The server refused the invitation ({r.status_code}).")
     out(f"✓ Sent it to {urlsplit(server).netloc}")
-    return pending.name, {"server": server, "holder": holder, "pending": pending.name}
+    return pending.name, state
 
 
 def wait_for_approval(state: dict, seconds: float, out=print) -> dict | None:
-    deadline = time.time() + seconds
+    deadline = time.monotonic() + seconds
     while True:
         body = fetch(state["server"], state["holder"])
         status = body.get("status")
@@ -166,7 +213,9 @@ def wait_for_approval(state: dict, seconds: float, out=print) -> dict | None:
             return body
         if status in ("declined", "ended"):
             raise SharedError("The owner declined this request.")
-        if time.time() >= deadline:
+        if status == "unknown":
+            raise SharedError("The server has no pairing for this key. Ask the owner for a new invitation.")
+        if time.monotonic() >= deadline:
             return None
         time.sleep(1)
 
@@ -182,13 +231,44 @@ def describe(warrant) -> str:
 
 def finish(state: dict, body: dict) -> tuple[str, dict]:
     """Pin the owner's key and move the pending folder to its final name."""
-    name = suggest_name(state["server"], body.get("name"))
-    pending = STORE / ".pending" / state.pop("pending")
+    validated_warrant(state, body)
+    while True:
+        name = suggest_name(state["server"], body.get("name"))
+        try:
+            (STORE / name).mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue
+    pending = STORE / ".pending" / state["pending"]
     (STORE / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.replace(pending, STORE / name)
-    state.update(issuer=body["issuer"], name=name)
-    save(name, state)
+    state = {**state, "issuer": body["issuer"], "name": name}
+    # Complete metadata before publishing the directory.
+    _write_private(pending / "server.json", json.dumps(state).encode())
+    os.rename(pending, STORE / name)
     return name, state
+
+
+def validated_warrant(state: dict, body: dict):
+    """This pairing contract accepts a single root-issued grant, not a delegated chain."""
+    from tenuo import PublicKey, Warrant
+
+    try:
+        issuer = body["issuer"]
+        if state.get("issuer", issuer) != issuer:
+            raise SharedError("This server's owner key changed since you paired. Ask for a new invitation.")
+        warrant = Warrant.from_base64(body["warrant"])
+        public = PublicKey.from_bytes(base64.b64decode(issuer, validate=True))
+        if not warrant.verify(bytes(public.to_bytes())):
+            raise SharedError("The grant's signature is invalid.")
+        if bytes(warrant.holder_key.to_bytes()) != base64.b64decode(state["holder"], validate=True):
+            raise SharedError("The grant belongs to a different holder.")
+        if warrant.is_expired():
+            raise SharedError("This access has expired. Ask the owner to renew it.")
+        return warrant
+    except SharedError:
+        raise
+    except Exception as exc:
+        raise SharedError("The shared server returned an invalid signed grant.") from exc
 
 
 # --- Claude Code registration ---------------------------------------------------------
@@ -212,14 +292,60 @@ def claude_add_command(name: str, scope: str) -> list[str]:
 def add_to_claude(name: str, scope: str) -> bool:
     if not shutil.which("claude"):
         return False
-    result = subprocess.run(claude_add_command(name, scope), capture_output=True, text=True, check=False)
-    return result.returncode == 0
+    state = load(name)
+    previous = state.get("registration")
+    if previous and registered_entry(name, previous) is not None:
+        if (previous["scope"] == scope and (scope == "user" or previous["cwd"] == str(Path.cwd().resolve()))
+                and registered_entry(name, previous) == previous["entry"]):
+            return True
+        raise SharedError("This access already has a registration. Remove that entry manually before moving it.")
+    command = claude_add_command(name, scope)
+    runner = command[command.index("--") + 1:]
+    registration = {"scope": scope, "cwd": str(Path.cwd().resolve()),
+                    "config": str(Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())).resolve() / ".claude.json"),
+                    "entry": {"type": "stdio", "command": runner[0], "args": runner[1:],
+                              "env": {"TENUO_SHARED_HOME": str(STORE)} if "TENUO_SHARED_HOME" in os.environ else {}}}
+    if registered_entry(name, registration) is not None:
+        raise SharedError(f"Claude already has a server named {name!r} in this scope; it was not changed.")
+    # Save before invoking Claude so an interruption cannot orphan an entry.
+    state["registration"] = registration
+    save(name, state)
+    result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30)
+    if result.returncode != 0:
+        raise SharedError("Claude Code could not add the server. Its key was retained; retry with `shared add`.")
+    return True
+
+
+def registered_entry(name: str, registration: dict):
+    scope = registration["scope"]
+    path = Path(registration["cwd"]) / ".mcp.json" if scope == "project" else Path(registration["config"])
+    try:
+        config = json.loads(path.read_text())
+        if scope == "local":
+            config = config.get("projects", {}).get(registration["cwd"], {})
+        return config.get("mcpServers", {}).get(name)
+    except FileNotFoundError:
+        return None
+    except (ValueError, AttributeError) as exc:
+        raise SharedError("Claude's configuration could not be read safely; no entry was changed.") from exc
 
 
 def remove_from_claude(name: str) -> None:
-    if shutil.which("claude"):
-        for scope in ("user", "local", "project"):
-            subprocess.run(["claude", "mcp", "remove", "--scope", scope, name], capture_output=True, check=False)
+    registration = load(name).get("registration")
+    if not registration:
+        return  # Never guess ownership of manually installed or legacy entries.
+    entry = registered_entry(name, registration)
+    if entry is None:
+        return
+    if entry != registration["entry"]:
+        raise SharedError("Claude's entry has changed since installation; remove it manually. The key was retained.")
+    if not shutil.which("claude"):
+        raise SharedError("Claude is not on PATH. The registration and key were retained.")
+    env = dict(os.environ, CLAUDE_CONFIG_DIR=str(Path(registration["config"]).parent))
+    result = subprocess.run(["claude", "mcp", "remove", "--scope", registration["scope"], name],
+                            cwd=registration["cwd"], env=env, capture_output=True, check=False, timeout=30)
+    if result.returncode != 0 or registered_entry(name, registration) is not None:
+        raise SharedError("Claude could not remove the recorded entry. The key was retained.")
 
 
 # --- the stdio MCP server Claude Code runs ---------------------------------------------
@@ -229,68 +355,74 @@ def refusal(text: str):
     return CallToolResult(content=[TextContent(type="text", text=text)], isError=True)
 
 
-def serve(name: str) -> None:
-    """Serve the owner's tools to Claude Code over stdio, signing each call."""
+def create_proxy(state: dict, key, upstream):
+    """Build the MCP handlers; the transport and SDK remain independently testable."""
     import asyncio
 
     from mcp.server import Server
-    from mcp.server.stdio import stdio_server
     from mcp.types import CallToolResult
-    from tenuo import PublicKey, Warrant, configure, key_scope, warrant_scope
+    from tenuo import PublicKey, configure, key_scope, warrant_scope
+
+    parse_link(state["server"] + "/#stored", state.get("allow_insecure_http", False))
+    if _b64(key.public_key_bytes()) != state["holder"]:
+        raise SharedError("The saved holder does not match this machine's key.")
+    configure(issuer_key=key, trusted_roots=[PublicKey.from_bytes(base64.b64decode(state["issuer"]))])
+    proxy = Server(f"tenuo-shared-{state['name']}")
+
+    def current():
+        # Fetch on every operation. Never use a stale cached grant on failure.
+        body = fetch(state["server"], state["holder"])
+        if body["status"] == "ended":
+            raise SharedError("The owner ended this access.")
+        if body["status"] != "approved":
+            raise SharedError(f"This access isn't active ({body['status']}).")
+        return validated_warrant(state, body)
+
+    @proxy.list_tools()
+    async def list_tools():
+        try:
+            warrant = await asyncio.to_thread(current)
+        except SharedError:
+            return []
+        allowed = set(warrant.tools)
+        return [t.model_copy(update={"outputSchema": None})
+                for t in await upstream.get_tools() if t.name in allowed]
+
+    @proxy.call_tool()
+    async def call_tool(tool: str, arguments: dict):
+        try:
+            warrant = await asyncio.to_thread(current)
+            if tool not in warrant.tools:
+                return refusal(f"Your access doesn't include {tool}. You can use "
+                               f"{', '.join(sorted(warrant.tools))}. Ask the owner if you need more.")
+            with warrant_scope(warrant), key_scope(key):
+                content = await upstream.call_tool(tool, dict(arguments or {}))
+            return CallToolResult(content=list(content or []), isError=False)
+        except SharedError as exc:
+            return refusal(str(exc))
+        except Exception:  # noqa: BLE001 - fail closed without leaking upstream errors
+            # Do not echo upstream exceptions: they may contain private arguments or URLs.
+            return refusal("The call failed or was not authorized. Check the server and your access before retrying.")
+
+    return proxy
+
+
+def serve(name: str) -> None:
+    """Serve the owner's tools over stdio with real SDK authorization and signing."""
+    import asyncio
+
+    from mcp.server.stdio import stdio_server
     from tenuo.mcp import SecureMCPClient
 
     state = load(name)
     key = _load_key(STORE / name)
-    configure(issuer_key=key, trusted_roots=[PublicKey.from_bytes(base64.b64decode(state["issuer"]))])
-    cache: dict = {"at": 0.0, "body": None}
-
-    def current() -> tuple[object | None, str | None]:
-        """The latest warrant, or a plain reason there isn't one."""
-        if time.time() - cache["at"] > WARRANT_CACHE_SECONDS:
-            cache.update(at=time.time(), body=fetch(state["server"], state["holder"]))
-        body = cache["body"]
-        if body.get("issuer") and body["issuer"] != state["issuer"]:
-            return None, "This server's owner key changed since you paired, so Tenuo won't call it."
-        status = body.get("status")
-        if status == "ended":
-            return None, "The owner ended this access."
-        if status != "approved":
-            return None, f"This access isn't active ({status})."
-        return Warrant.from_base64(body["warrant"]), None
+    parse_link(state["server"] + "/#stored", state.get("allow_insecure_http", False))
 
     async def run():
-        async with SecureMCPClient(url=f"{state['server']}/mcp", transport="http", inject_warrant=True) as up:
-            proxy = Server(f"tenuo-shared-{name}")
-
-            @proxy.list_tools()
-            async def _list():
-                warrant, _ = await asyncio.to_thread(current)
-                allowed = set(warrant.tools) if warrant else set()
-                # Show Claude only what this access covers. Results come back as content,
-                # so drop output schemas rather than claim structured output we don't relay.
-                return [t.model_copy(update={"outputSchema": None})
-                        for t in await up.get_tools() if t.name in allowed]
-
-            @proxy.call_tool()
-            async def _call(tool: str, arguments: dict):
-                try:
-                    warrant, reason = await asyncio.to_thread(current)
-                except SharedError as exc:
-                    return refusal(str(exc))
-                if warrant is None:
-                    return refusal(reason)
-                if tool not in warrant.tools:
-                    return refusal(f"Your access doesn't include {tool}. You can use "
-                                   f"{', '.join(sorted(warrant.tools))}. Ask the owner if you need more.")
-                with warrant_scope(warrant), key_scope(key):
-                    try:
-                        content = await up.call_tool(tool, dict(arguments or {}))
-                    except Exception as exc:  # noqa: BLE001 - any failure becomes a plain refusal for Claude
-                        return refusal(f"Not allowed: {str(exc).splitlines()[0]}")
-                return CallToolResult(content=list(content or []), isError=False)
-
-            async with stdio_server() as (r, w):
-                await proxy.run(r, w, proxy.create_initialization_options())
+        async with SecureMCPClient(url=f"{state['server']}/mcp", transport="http", inject_warrant=True) as upstream:
+            proxy = create_proxy(state, key, upstream)
+            async with stdio_server() as (read, write):
+                await proxy.run(read, write, proxy.create_initialization_options())
 
     asyncio.run(run())
 
@@ -298,13 +430,30 @@ def serve(name: str) -> None:
 # --- commands --------------------------------------------------------------------------
 def cmd_accept(args) -> int:
     try:
-        _server, code = parse_link(args.link)
-        folder = hashlib.sha256(code.encode()).hexdigest()[:12]
+        server, code = parse_link(args.link, getattr(args, "allow_insecure_http", False))
+        with mutation_lock(pending_id(server, code)):
+            return _cmd_accept(args)
+    except (SharedError, OSError, ValueError) as exc:
+        print(f"✗ {exc}")
+        return 2
+
+
+def _cmd_accept(args) -> int:
+    try:
+        insecure = getattr(args, "allow_insecure_http", False)
+        server, code = parse_link(args.link, insecure)
+        if not math.isfinite(args.wait) or args.wait < 0:
+            raise SharedError("--wait must be a finite, non-negative number.")
+        if insecure:
+            print("Warning: HTTP does not authenticate the owner or protect tool data.", file=sys.stderr)
+        folder = pending_id(server, code)
         saved = STORE / ".pending" / folder / "state.json"
         if saved.exists():  # running the same command again resumes the wait
             state = json.loads(saved.read_text())
+            if fetch(server, state["holder"])["status"] == "unknown":
+                folder, state = pair(args.link, args.person, args.agent, allow_insecure_http=insecure)
         else:
-            folder, state = pair(args.link, args.person, args.agent)
+            folder, state = pair(args.link, args.person, args.agent, allow_insecure_http=insecure)
         print(f"… Waiting for the owner to approve. Tell them your key is "
               f"{fingerprint(base64.b64decode(state['holder']))}.")
         body = wait_for_approval(state, args.wait)
@@ -320,7 +469,7 @@ def cmd_accept(args) -> int:
         print(f"✗ {exc}")
         return 2
 
-    command = " ".join(claude_add_command(name, args.scope))
+    command = shlex.join([*runner_command(name)[:-2], "add", name, "--scope", args.scope])
     if args.no_claude:
         print(f"\nTo use it in Claude Code, run:\n  {command}")
         return 0
@@ -333,7 +482,12 @@ def cmd_accept(args) -> int:
         if answer.strip().lower() in ("n", "no"):
             print(f"Not added. To add it later:\n  {command}")
             return 0
-    if add_to_claude(name, args.scope):
+    try:
+        added = add_to_claude(name, args.scope)
+    except (SharedError, OSError, subprocess.SubprocessError) as exc:
+        print(f"✗ Registration failed: {exc}. The key was retained.")
+        return 2
+    if added:
         print(f"✓ Added {name!r} to Claude Code. Start a new Claude Code session and ask it to use {name}.")
     else:
         print(f"✗ Claude Code didn't accept the change. Run it yourself:\n  {command}")
@@ -342,18 +496,33 @@ def cmd_accept(args) -> int:
 
 def cmd_shared(args) -> int:
     try:
+        if args.shared_cmd in ("add", "remove"):
+            with mutation_lock(args.name):
+                return _cmd_shared(args)
+        return _cmd_shared(args)
+    except (SharedError, OSError, ValueError) as exc:
+        print(f"✗ {exc}", file=sys.stderr if args.shared_cmd == "run" else sys.stdout)
+        return 2
+
+
+def _cmd_shared(args) -> int:
+    try:
         if args.shared_cmd == "run":
             serve(args.name)
+            return 0
+        if args.shared_cmd == "add":
+            if not add_to_claude(args.name, args.scope):
+                raise SharedError("Claude is not on PATH. Install it and retry.")
+            print(f"✓ Added {args.name!r} to Claude Code.")
             return 0
         if args.shared_cmd == "remove":
             load(args.name)
             remove_from_claude(args.name)
             shutil.rmtree(STORE / args.name)
-            print(f"✓ Removed {args.name!r} from Claude Code and deleted this machine's key for it.")
+            print(f"✓ Deleted the key for {args.name!r} and removed its recorded registration, if any. "
+                  "Manually installed entries must be removed manually.")
             return 0
         # list
-        from tenuo import Warrant
-
         shown = names()
         if not shown:
             print("Nothing has been shared with you on this machine yet.")
@@ -363,12 +532,12 @@ def cmd_shared(args) -> int:
             try:
                 body = fetch(state["server"], state["holder"])
                 status = body.get("status")
-                detail = describe(Warrant.from_base64(body["warrant"])) if status == "approved" else status
-            except SharedError:
-                detail = "server unreachable"
+                detail = describe(validated_warrant(state, body)) if status == "approved" else status
+            except SharedError as exc:
+                detail = str(exc)
             print(f"{name:<16} {urlsplit(state['server']).netloc:<24} {detail}")
         return 0
-    except SharedError as exc:
+    except (SharedError, OSError, subprocess.SubprocessError) as exc:
         print(f"✗ {exc}", file=sys.stderr if args.shared_cmd == "run" else sys.stdout)
         return 2
 
@@ -376,6 +545,8 @@ def cmd_shared(args) -> int:
 def add_parsers(sub) -> None:
     pa = sub.add_parser("accept", help="use an MCP server someone shared with you (one invitation link)")
     pa.add_argument("link", help="the invitation link you were sent")
+    pa.add_argument("--allow-insecure-http", action="store_true",
+                    help="allow unauthenticated HTTP only on a trusted private network or for local development")
     pa.add_argument("--as", dest="person", default=os.environ.get("USER", "guest"),
                     help="your name, shown to the owner")
     pa.add_argument("--agent", default="Claude Code", help="shown to the owner")
@@ -387,6 +558,9 @@ def add_parsers(sub) -> None:
     ps = sub.add_parser("shared", help="list or remove what has been shared with you")
     pss = ps.add_subparsers(dest="shared_cmd", required=True)
     pss.add_parser("list", help="what has been shared with you, and until when")
+    padd = pss.add_parser("add", help="register previously accepted access in Claude Code")
+    padd.add_argument("name")
+    padd.add_argument("--scope", choices=("user", "local", "project"), default="user")
     pr = pss.add_parser("remove", help="remove a shared server and this machine's key for it")
     pr.add_argument("name")
     prun = pss.add_parser("run", help=argparse_suppress())

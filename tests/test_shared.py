@@ -13,7 +13,7 @@ from tenuo import SigningKey, Warrant, Wildcard
 
 from tenuo_claude_code import shared
 
-LINK = "http://owner.example:8765/#HG-AAAA-BBBB"
+LINK = "https://owner.example:8765/#HG-AAAA-BBBB"
 
 
 class FakeOwner:
@@ -46,7 +46,7 @@ class FakeOwner:
         if self.status == "approved":
             body.update(warrant=self.warrant.to_base64(), name="Calendar",
                         issuer=base64.b64encode(bytes(self.issuer.public_key_bytes())).decode())
-        return _Response(200 if self.status == "approved" else 202, body)
+        return _Response({"approved": 200, "pending": 202, "declined": 410, "ended": 410, "unknown": 404}[self.status], body)
 
 
 class _Response:
@@ -81,10 +81,10 @@ def owner(tmp_path, monkeypatch):
 
 def test_link_must_be_whole():
     with pytest.raises(shared.SharedError, match="whole invitation link"):
-        shared.parse_link("http://owner.example:8765/")
+        shared.parse_link("https://owner.example:8765/")
     with pytest.raises(shared.SharedError):
         shared.parse_link("HG-AAAA-BBBB")
-    assert shared.parse_link(f"'{LINK}'") == ("http://owner.example:8765", "HG-AAAA-BBBB")
+    assert shared.parse_link(f"'{LINK}'") == ("https://owner.example:8765", "HG-AAAA-BBBB")
 
 
 def test_accept_pins_the_owner_key_and_keeps_the_key_private(owner, capsys):
@@ -92,7 +92,7 @@ def test_accept_pins_the_owner_key_and_keeps_the_key_private(owner, capsys):
     assert shared.cmd_accept(_args()) == 0
     out = capsys.readouterr().out
     assert "Approved: list_events until" in out
-    assert "claude mcp add --scope user calendar --" in out
+    assert "shared add calendar --scope user" in out
     state = shared.load("calendar")
     assert state["issuer"] == base64.b64encode(bytes(owner.issuer.public_key_bytes())).decode()
     folder = shared.STORE / "calendar"
@@ -155,3 +155,157 @@ def test_list_and_remove(owner, capsys):
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
     assert not (shared.STORE / "calendar").exists()
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
+
+
+@pytest.mark.parametrize("link", ["http://public.example/#code", "https://user:pass@host/#code",
+                                  "https://host/base/#code", "https://host/?secret=x#code"])
+def test_unsafe_links_rejected(link):
+    with pytest.raises(shared.SharedError):
+        shared.parse_link(link)
+
+
+def test_http_requires_explicit_opt_in():
+    assert shared.parse_link("http://localhost:8000/#code", True) == ("http://localhost:8000", "code")
+
+
+def test_interrupt_after_pairing_resumes(owner, monkeypatch):
+    original = shared.wait_for_approval
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(shared, "wait_for_approval", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        shared.cmd_accept(_args())
+    assert owner.code_used
+    owner.approve()
+    monkeypatch.setattr(shared, "wait_for_approval", original)
+    assert shared.cmd_accept(_args()) == 0
+
+
+def test_lost_post_response_resumes(owner, monkeypatch):
+    def lost(method, url, **kw):
+        response = owner(method, url, **kw)
+        if method == "POST":
+            raise shared.SharedError("connection lost after submission")
+        return response
+    monkeypatch.setattr(shared, "_http", lost)
+    assert shared.cmd_accept(_args()) == 2
+    owner.approve()
+    monkeypatch.setattr(shared, "_http", owner)
+    assert shared.cmd_accept(_args()) == 0
+
+
+def test_pending_identity_includes_origin():
+    assert shared.pending_id("https://one", "same") != shared.pending_id("https://two", "same")
+
+
+@pytest.mark.parametrize("name", ["../calendar", "/tmp/calendar", ".pending", ""])
+def test_names_cannot_escape_store(name):
+    with pytest.raises(shared.SharedError):
+        shared.load(name)
+
+
+@pytest.mark.parametrize("status,body", [(500, {"status": "approved"}), (200, []),
+                                         (200, {"status": "approved"}), (302, {"status": "pending"})])
+def test_invalid_server_responses_fail_closed(monkeypatch, status, body):
+    monkeypatch.setattr(shared, "_http", lambda *a, **kw: _Response(status, body))
+    with pytest.raises(shared.SharedError):
+        shared.fetch("https://owner", "holder")
+
+
+def test_removal_only_owns_recorded_scope(owner, tmp_path, monkeypatch):
+    import json
+    import subprocess
+    owner.approve_on_pair = True
+    shared.cmd_accept(_args())
+    project = tmp_path / "original"
+    project.mkdir()
+    config = tmp_path / ".claude.json"
+    unrelated = {"command": "unrelated", "args": []}
+    config.write_text(json.dumps({"mcpServers": {"calendar": unrelated}}))
+    entry = {"type": "stdio", "command": "/bin/ours", "args": ["shared", "run", "calendar"], "env": {}}
+    project_config = project / ".mcp.json"
+    project_config.write_text(json.dumps({"mcpServers": {"calendar": entry}}))
+    state = shared.load("calendar")
+    state["registration"] = {"scope": "project", "cwd": str(project), "config": str(config), "entry": entry}
+    shared.save("calendar", state)
+    calls = []
+    def run(command, **kw):
+        calls.append((command, kw))
+        project_config.write_text('{"mcpServers": {}}')
+        return subprocess.CompletedProcess(command, 0)
+    monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
+    monkeypatch.setattr(shared.subprocess, "run", run)
+    monkeypatch.chdir(tmp_path)
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
+    assert len(calls) == 1 and calls[0][0] == ["claude", "mcp", "remove", "--scope", "project", "calendar"]
+    assert calls[0][1]["cwd"] == str(project)
+    assert json.loads(config.read_text())["mcpServers"]["calendar"] == unrelated
+
+
+def test_changed_entry_retains_key(owner, tmp_path, monkeypatch):
+    import json
+    owner.approve_on_pair = True
+    shared.cmd_accept(_args())
+    config = tmp_path / ".claude.json"
+    config.write_text(json.dumps({"mcpServers": {"calendar": {"command": "replacement"}}}))
+    state = shared.load("calendar")
+    state["registration"] = {"scope": "user", "cwd": str(tmp_path), "config": str(config), "entry": {"command": "original"}}
+    shared.save("calendar", state)
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: pytest.fail("must not remove changed entry"))
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
+    assert (shared.STORE / "calendar" / "key").exists()
+
+
+def test_concurrent_pairing_is_rejected_without_replacing_key(owner):
+    server, code = shared.parse_link(LINK)
+    with shared.mutation_lock(shared.pending_id(server, code)):
+        assert shared.cmd_accept(_args()) == 2
+    assert not owner.code_used
+
+
+def test_invalid_signature_not_pinned(owner):
+    owner.approve_on_pair = True
+    original = owner.__call__
+    def forged(method, url, **kw):
+        response = original(method, url, **kw)
+        if method == "GET":
+            response._body["issuer"] = shared._b64(SigningKey.generate().public_key_bytes())
+        return response
+    shared._http = forged
+    try:
+        assert shared.cmd_accept(_args()) == 2
+        assert shared.names() == []
+    finally:
+        shared._http = owner
+
+
+def test_expired_grant_is_rejected(owner, monkeypatch):
+    owner.approve_on_pair = True
+    assert shared.cmd_accept(_args()) == 0
+    state = shared.load("calendar")
+    body = owner("GET", "https://owner/tenuo/warrant").json()
+    # Use a genuinely expired signed grant; the pairing fixture stubs time.sleep.
+    import threading
+    holder = _public(state["holder"])
+    expired = Warrant.mint_builder().holder(holder).capability("read", day=Wildcard()).ttl(1).mint(owner.issuer)
+    body["warrant"] = expired.to_base64()
+    threading.Event().wait(2)
+    with pytest.raises(shared.SharedError, match="expired"):
+        shared.validated_warrant(state, body)
+
+
+def test_remove_failure_retains_key(owner, tmp_path, monkeypatch):
+    import json
+    import subprocess
+    owner.approve_on_pair = True
+    shared.cmd_accept(_args())
+    config = tmp_path / ".claude.json"
+    entry = {"command": "ours"}
+    config.write_text(json.dumps({"mcpServers": {"calendar": entry}}))
+    state = shared.load("calendar")
+    state["registration"] = {"scope": "user", "cwd": str(tmp_path), "config": str(config), "entry": entry}
+    shared.save("calendar", state)
+    monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1))
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
+    assert (shared.STORE / "calendar" / "key").exists()
