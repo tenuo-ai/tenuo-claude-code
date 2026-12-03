@@ -309,3 +309,67 @@ def test_remove_failure_retains_key(owner, tmp_path, monkeypatch):
     monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1))
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
     assert (shared.STORE / "calendar" / "key").exists()
+
+
+def test_accept_registration_blocks_concurrent_removal(owner, monkeypatch):
+    import subprocess
+
+    owner.approve_on_pair = True
+    monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
+
+    def run(command, **kwargs):
+        assert command[1:3] == ["mcp", "add"]
+        assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
+        assert (shared.STORE / "calendar" / "key").exists()
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(shared.subprocess, "run", run)
+    assert shared.cmd_accept(_args(yes=True, no_claude=False)) == 0
+
+
+@pytest.mark.parametrize("scope", ["user", "local"])
+def test_add_does_not_report_success_in_different_config(owner, tmp_path, monkeypatch, scope):
+    import json
+
+    owner.approve_on_pair = True
+    assert shared.cmd_accept(_args()) == 0
+    entry = {"command": "ours"}
+    config = tmp_path / ".claude.json"
+    cwd = str(shared.Path.cwd().resolve())
+    scoped = {"mcpServers": {"calendar": entry}}
+    config.write_text(json.dumps(scoped if scope == "user" else {"projects": {cwd: scoped}}))
+    state = shared.load("calendar")
+    state["registration"] = {"scope": scope, "cwd": cwd, "config": str(config), "entry": entry}
+    shared.save("calendar", state)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "other"))
+    monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
+    monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: pytest.fail("must not move the registration"))
+
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="add", name="calendar", scope=scope)) == 2
+    assert shared.load("calendar")["registration"] == state["registration"]
+
+
+def test_user_remove_works_after_original_directory_is_deleted(owner, tmp_path, monkeypatch):
+    import json
+    import subprocess
+
+    owner.approve_on_pair = True
+    assert shared.cmd_accept(_args()) == 0
+    config = tmp_path / ".claude.json"
+    entry = {"command": "ours"}
+    config.write_text(json.dumps({"mcpServers": {"calendar": entry}}))
+    state = shared.load("calendar")
+    state["registration"] = {
+        "scope": "user", "cwd": str(tmp_path / "deleted"), "config": str(config), "entry": entry,
+    }
+    shared.save("calendar", state)
+    monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
+
+    def run(command, **kwargs):
+        assert kwargs["cwd"] is None
+        config.write_text("{}")
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(shared.subprocess, "run", run)
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
+    assert not (shared.STORE / "calendar" / "key").exists()

@@ -290,19 +290,27 @@ def claude_add_command(name: str, scope: str) -> list[str]:
 
 
 def add_to_claude(name: str, scope: str) -> bool:
+    with mutation_lock(name):
+        return _add_to_claude(name, scope)
+
+
+def _add_to_claude(name: str, scope: str) -> bool:
     if not shutil.which("claude"):
         return False
     state = load(name)
+    cwd = str(Path.cwd().resolve())
+    config = str(Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())).resolve() / ".claude.json")
     previous = state.get("registration")
-    if previous and registered_entry(name, previous) is not None:
-        if (previous["scope"] == scope and (scope == "user" or previous["cwd"] == str(Path.cwd().resolve()))
-                and registered_entry(name, previous) == previous["entry"]):
+    existing = registered_entry(name, previous) if previous else None
+    if existing is not None:
+        if (previous["scope"] == scope and (scope == "user" or previous["cwd"] == cwd)
+                and (scope == "project" or previous["config"] == config)
+                and existing == previous["entry"]):
             return True
         raise SharedError("This access already has a registration. Remove that entry manually before moving it.")
     command = claude_add_command(name, scope)
     runner = command[command.index("--") + 1:]
-    registration = {"scope": scope, "cwd": str(Path.cwd().resolve()),
-                    "config": str(Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home())).resolve() / ".claude.json"),
+    registration = {"scope": scope, "cwd": cwd, "config": config,
                     "entry": {"type": "stdio", "command": runner[0], "args": runner[1:],
                               "env": {"TENUO_SHARED_HOME": str(STORE)} if "TENUO_SHARED_HOME" in os.environ else {}}}
     if registered_entry(name, registration) is not None:
@@ -343,7 +351,8 @@ def remove_from_claude(name: str) -> None:
         raise SharedError("Claude is not on PATH. The registration and key were retained.")
     env = dict(os.environ, CLAUDE_CONFIG_DIR=str(Path(registration["config"]).parent))
     result = subprocess.run(["claude", "mcp", "remove", "--scope", registration["scope"], name],
-                            cwd=registration["cwd"], env=env, capture_output=True, check=False, timeout=30)
+                            cwd=None if registration["scope"] == "user" else registration["cwd"],
+                            env=env, capture_output=True, check=False, timeout=30)
     if result.returncode != 0 or registered_entry(name, registration) is not None:
         raise SharedError("Claude could not remove the recorded entry. The key was retained.")
 
@@ -496,7 +505,7 @@ def _cmd_accept(args) -> int:
 
 def cmd_shared(args) -> int:
     try:
-        if args.shared_cmd in ("add", "remove"):
+        if args.shared_cmd == "remove":
             with mutation_lock(args.name):
                 return _cmd_shared(args)
         return _cmd_shared(args)
