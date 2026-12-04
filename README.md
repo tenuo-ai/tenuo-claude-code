@@ -219,6 +219,52 @@ tenuo-claude bootstrap --native --pack filesystem-dev --cloud
 
 Then follow the Cloud setup prompts. [Details: Cloud mode](#cloud-mode).
 
+## Use an MCP server someone shared with you
+
+Someone sent you an invitation link to their MCP server. Two commands, and Claude Code can use it:
+
+```bash
+uv tool install tenuo-claude-code
+tenuo-claude accept 'https://their-server/#HG-XXXX-XXXX'
+```
+
+```
+✓ Created a key for this computer (fingerprint 7980-9ea8)
+✓ Sent it to their-server
+… Waiting for the owner to approve. Tell them your key is 7980-9ea8.
+✓ Approved: list_events until Thu 22:43 EST
+
+Add 'calendar' to Claude Code for all your projects? Nothing else in Claude changes. [Y/n]
+✓ Added 'calendar' to Claude Code. Start a new Claude Code session and ask it to use calendar.
+```
+
+What happens:
+
+- A key is created for this computer and never leaves it. The owner approves it on their side.
+- The owner's public key is learned over verified HTTPS and pinned when they approve. Only accept links from an owner you trust.
+- One MCP server is added to Claude Code. Each call is signed with your key and the owner's latest
+  grant, and the owner's server checks it before the tool runs. Claude sees only the tools you were given.
+- When the owner extends, narrows or ends your access, it applies on your next call. Tools they add
+  appear in your next Claude Code session.
+
+`accept` adds one MCP registration and no hooks, policy or authorizer. The default user scope leaves project files alone; `--scope project` writes that project's `.mcp.json`.
+Claude Code's other tools and permissions work exactly as before. Keys live in `~/.tenuo/shared/`,
+readable only by you.
+
+```bash
+tenuo-claude shared list              # what's been shared with you, and until when
+tenuo-claude shared remove calendar   # remove it from Claude Code and delete this machine's key
+```
+
+Options: `--scope project` adds the server to the current project only; `--no-claude` prints the
+`shared add NAME --scope SCOPE` command instead of registering it. This keeps registration ownership recorded for safe removal.
+
+HTTPS is required. `--allow-insecure-http` is an explicit exception for local development or a trusted private network; it does not authenticate the owner or protect tool arguments/results.
+
+You can interrupt approval and rerun the same invitation to resume. `shared add NAME` retries registration without consuming another invitation. Removal checks the recorded scope, project and command; changed entries or failed removals retain the key for recovery. Legacy or manually installed entries must be removed manually.
+
+This requires an owner server implementing the [shared-access contract](docs/SHARED_ACCESS.md). The Hermes owner-side prototype remains experimental; this client does not make that server production-ready.
+
 ## Install as a Claude Code plugin
 
 There are two editions of the plugin. Use one.
