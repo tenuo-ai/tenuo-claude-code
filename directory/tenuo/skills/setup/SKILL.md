@@ -69,10 +69,17 @@ user declines, the upgrade fails, or the old version remains, report that setup
 has paused without changing the project's policy or wiring. Do not bypass an
 enforcement denial; give the command to the user for their own terminal.
 
-Upgrading the CLI does not replace an existing native authorizer. If the user
-wants that binary reinstalled through checksum verification, offer
-`<cli> install-authorizer --force` separately, using the project binding from the
-steps above. Restart it only through the project's normal workflow and with the
-user's approval; managed deployments require their administrator.
+Upgrading the CLI does not replace an existing native authorizer. Before offering
+reinstallation, confirm that the active binary is the CLI-managed copy, using
+existing status/check output or confirmation from its owner. If its location or
+ownership is unclear, ask the owner and pause this optional step. An external
+`TENUO_AUTHORIZER_BIN` override or another externally managed binary stays with
+its owner; `install-authorizer --force` only replaces the CLI-managed copy and
+does not verify or replace that external binary.
+
+For a confirmed CLI-managed binary, offer `<cli> install-authorizer --force`
+separately, using the project binding from the steps above. Restart it only
+through the project's normal workflow and with the user's approval; managed
+deployments require their administrator.
 
 Switch to `mode: enforce` only when the user asks for it, after they have reviewed the policy. They apply it with `tenuo-claude refresh`. Never demonstrate a block with a destructive command or a real secret. Local governance can be removed by the person who owns the machine; an organization that needs it to hold against that uses managed settings.

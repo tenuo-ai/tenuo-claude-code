@@ -89,11 +89,20 @@ policy exists, and bootstrap. An upgrade requires its own approval.
    when pipx is what the machine has). If neither installer exists, say that uv
    or pipx must be installed first; do not claim setup succeeded. Use a
    persistent install, not `uvx`: the hooks need the executable after this
-   session. Do not replace an existing development install. Apply the version
-   check
-   below before bootstrap or repair. The launcher reports the CLI path even
-   before a policy exists, but does not execute `--version` in that case.
-   If the path is not on `PATH`, tell the user once that `uv tool update-shell` adds it.
+   session. Do not replace an existing development install. After installation,
+   rerun the launcher to discover the installed CLI path:
+
+   ```sh
+   "${CLAUDE_PLUGIN_ROOT}/scripts/tenuo-hook" run --version
+   ```
+
+   Use the CLI path from this new output, not the earlier `not installed`
+   output. If no path is reported, stop and report that the installed CLI
+   could not be located; do not guess a path or bootstrap. Before a policy
+   exists, this call reports the path but does not execute `--version`.
+   Apply the version check below before bootstrap or repair, reusing the
+   version if the launcher already printed it. If the path is not on `PATH`,
+   tell the user once that `uv tool update-shell` adds it.
 3. Apply the version check below to an existing CLI too, then bootstrap a fresh
    local project. Say first that this installs a native
    authorizer, creates `tenuo.yaml`, keeps private state outside the project
@@ -184,11 +193,18 @@ user declines, the upgrade fails, or the old version remains, report that setup
 has paused without changing the project's policy or wiring. Do not bypass an
 enforcement denial; give the command to the user for their own terminal.
 
-Upgrading the CLI does not replace an existing native authorizer. If the user
-wants that binary reinstalled through checksum verification, offer
-`<cli> install-authorizer --force` separately, using the project binding from the
-steps above. Restart it only through the project's normal workflow and with the
-user's approval; managed deployments require their administrator.
+Upgrading the CLI does not replace an existing native authorizer. Before offering
+reinstallation, confirm that the active binary is the CLI-managed copy, using
+existing status/check output or confirmation from its owner. If its location or
+ownership is unclear, ask the owner and pause this optional step. An external
+`TENUO_AUTHORIZER_BIN` override or another externally managed binary stays with
+its owner; `install-authorizer --force` only replaces the CLI-managed copy and
+does not verify or replace that external binary.
+
+For a confirmed CLI-managed binary, offer `<cli> install-authorizer --force`
+separately, using the project binding from the steps above. Restart it only
+through the project's normal workflow and with the user's approval; managed
+deployments require their administrator.
 
 Switch to `mode: enforce` only when the user requests it, after reviewing the
 policy. Apply with `refresh`, then `verify` and `status`. Never demonstrate a
