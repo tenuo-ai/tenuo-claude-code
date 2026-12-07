@@ -67,9 +67,14 @@ or `PYPI_TOKEN` secret).
 Release steps:
 
 1. Bump `version` in `pyproject.toml`, `src/tenuo_claude_code/__init__.py`, and `uv.lock`.
-   If anything under `plugins/tenuo/` changed, also bump `version` in
-   `plugins/tenuo/.claude-plugin/plugin.json` (installed plugins only update when it changes)
-   and run `claude plugin validate . --strict` and `claude plugin validate plugins/tenuo --strict`.
+   Keep both plugin manifest versions aligned with the package version:
+   `plugins/tenuo/.claude-plugin/plugin.json` and
+   `directory/tenuo/.claude-plugin/plugin.json`. Installed plugins only update
+   when their manifest version changes. Review the CLI minimum version in both
+   setup skills when release requirements change. Run
+   `claude plugin validate . --strict`,
+   `claude plugin validate plugins/tenuo --strict`, and
+   `claude plugin validate directory/tenuo --strict`.
 2. Commit (`Release X.Y.Z`) and push the `vX.Y.Z` tag (this triggers the PyPI publish).
 3. Always publish brief release notes:
    `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes "<one short paragraph or a few bullets>"`.

@@ -60,3 +60,11 @@ Ask in your own words; Claude starts the matching skill and asks before it insta
 This is the full edition, installed from this repository. The Claude plugin directory lists a skills-only edition from [`directory/tenuo`](https://github.com/tenuo-ai/tenuo-claude-code/tree/main/directory/tenuo); use one or the other.
 
 Full documentation: [tenuo-ai/tenuo-claude-code](https://github.com/tenuo-ai/tenuo-claude-code#readme). License: Apache-2.0.
+
+## Versions and CLI upgrades
+
+Plugin version **0.8.1** aligns with the Python CLI release. Installing or updating
+the plugin does not upgrade an existing CLI. `/tenuo:setup` checks for CLI 0.8.1
+or newer and offers an approved upgrade through the existing uv or pipx tool
+installation. It preserves newer versions and leaves development and managed
+installations with their owners. The native authorizer remains version 0.3.10.

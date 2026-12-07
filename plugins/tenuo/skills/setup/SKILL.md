@@ -22,9 +22,11 @@ duplicate decisions. Do not write hook settings by hand.
 
 ## How to run commands here
 
-A fresh setup should cost the user two approvals: the install and the bootstrap.
+A fresh setup needs approval for installation, a direct version check before a
+policy exists, and bootstrap. An upgrade requires its own approval.
 
-- Read-only checks go through the plugin's launcher script. It is pre-approved,
+- Read-only checks go through the plugin's launcher script, except the direct
+  version and installer checks listed below. It is pre-approved,
   finds the CLI even when it is not on `PATH`, and runs it in the project root.
   Copy it exactly, quotes included, and change only the last word:
 
@@ -37,10 +39,12 @@ A fresh setup should cost the user two approvals: the install and the bootstrap.
 - One plain command per call: no `&&`, `;`, pipes, redirects, shell variables
   or subshells. Each of those is refused or adds an approval.
 - Do not probe the environment, the home directory or the state directory with
-  shell commands. The launcher output above already says whether a policy
+  shell commands, apart from the installer checks in the upgrade section.
+  The launcher output above already says whether a policy
   exists and where, whether the CLI is installed and where, and whether Cloud
   credentials exist. Never display private keys or credential files.
-- Commands that change something (`uv tool install`, `bootstrap`, `init`,
+- Commands that change something (`uv tool install`, `uv tool upgrade`, `pipx upgrade`,
+  `bootstrap`, `init`,
   `refresh`, `up`) run as ordinary commands. So do `verify`, whose self-test
   writes probe files into the project, and `check`, which runs the project's
   launcher script when one exists. They all run with the CLI path the launcher
@@ -64,7 +68,8 @@ A fresh setup should cost the user two approvals: the install and the bootstrap.
      Cloud setup and ask for the intended policy. A local bootstrap would move
      those files aside.
    - **A `Plugin:` line that names a project root**: an existing setup. Go to
-     step 4. If that root is not the directory the user means, ask before
+     step 4 after applying the version check below. If that root is not the
+     directory the user means, ask before
      changing anything.
    - **`tool calls will be denied until this is fixed`**: say calls are being
      denied and give the fix the line names (for example a `TENUO_PROJECT_DIR`
@@ -74,19 +79,23 @@ A fresh setup should cost the user two approvals: the install and the bootstrap.
      terminal and ask them to run `/tenuo:setup` again afterwards. Stop there.
    - **A `Plugin:` line and `tenuo-claude not found`**, without the denial
      above: the project has a policy but this machine has no CLI yet. Do step 2
-     to install it, then continue at step 4.
+     to install it, apply the version check below, then continue at step 4.
    - **`The only tenuo-claude found is inside this project`**: the plugin will
-     not run that copy before setup. Do step 2 to install the CLI for the user,
-     then continue at step 4.
+     not run that copy before setup. Ask the user to check its version in their
+     terminal and identify its owner. Do not install a second copy or replace
+     a development installation; pause until the user supplies a suitable CLI.
 2. Install the CLI when the output says `not installed`:
    `uv tool install tenuo-claude-code` (or `pipx install tenuo-claude-code`
    when pipx is what the machine has). If neither installer exists, say that uv
    or pipx must be installed first; do not claim setup succeeded. Use a
    persistent install, not `uvx`: the hooks need the executable after this
-   session. Do not replace an existing development install. Then run the
-   launcher with `--version`; its output gives the CLI's full path. If that
-   path is not on `PATH`, tell the user once that `uv tool update-shell` adds it.
-3. Bootstrap a fresh local project. Say first that this installs a native
+   session. Do not replace an existing development install. Apply the version
+   check
+   below before bootstrap or repair. The launcher reports the CLI path even
+   before a policy exists, but does not execute `--version` in that case.
+   If the path is not on `PATH`, tell the user once that `uv tool update-shell` adds it.
+3. Apply the version check below to an existing CLI too, then bootstrap a fresh
+   local project. Say first that this installs a native
    authorizer, creates `tenuo.yaml`, keeps private state outside the project
    under `~/.tenuo`, and merges hook and MCP settings into the project. Then
    run, with the CLI path from step 2 and the path on the `Project:` line:
@@ -141,6 +150,45 @@ A fresh setup should cost the user two approvals: the install and the bootstrap.
    the next two steps: open a new Claude Code session in the project so the
    project hooks load, and after some normal work ask "what did Claude do?"
    (or run `/tenuo:audit`) to see what the policy would have stopped.
+
+## CLI version check and upgrades
+
+This plugin is version **0.8.1** and expects CLI **0.8.1 or newer**. Plugin
+updates do not upgrade an already installed Python CLI.
+
+For an existing governed project, run the plugin launcher with `--version`.
+Before a policy exists, the launcher only reports a CLI path: run
+`<cli-path> --version` as an ordinary command the user approves. If the launcher
+refuses to run a project-local copy, ask the user to run that version check in
+their own terminal; do not execute or replace it automatically.
+
+Compare semantic versions numerically (for example, 0.10.0 is newer than
+0.8.1). Keep stable 0.8.1 or newer installations; never downgrade them. Treat
+prerelease, development, editable or unparseable versions as requiring the user's
+review, not permission to replace their installation.
+
+For an older stable CLI, explain that 0.8.1 adds verified native downloads and
+startup safeguards, and offer an upgrade before continuing setup. Ask which
+installer owns that CLI if it is not already known. If needed, the user can
+approve `uv tool list` and `uv tool dir --bin`, or `pipx list`, to identify the
+installation. Do not upgrade a different copy merely because it has the same
+package name. If ownership or the executable path is unclear, give the user the
+upgrade command to run in the owning environment and stop. Development installs
+and administrator-managed deployments stay with their owner or administrator.
+
+With approval, run `uv tool upgrade tenuo-claude-code` for a uv tool installation,
+or `pipx upgrade tenuo-claude-code` for a pipx installation. Do not switch
+installers or install a second copy. Then repeat `--version` using the same CLI
+path. Continue only after confirming a stable version of at least 0.8.1. If the
+user declines, the upgrade fails, or the old version remains, report that setup
+has paused without changing the project's policy or wiring. Do not bypass an
+enforcement denial; give the command to the user for their own terminal.
+
+Upgrading the CLI does not replace an existing native authorizer. If the user
+wants that binary reinstalled through checksum verification, offer
+`<cli> install-authorizer --force` separately, using the project binding from the
+steps above. Restart it only through the project's normal workflow and with the
+user's approval; managed deployments require their administrator.
 
 Switch to `mode: enforce` only when the user requests it, after reviewing the
 policy. Apply with `refresh`, then `verify` and `status`. Never demonstrate a
