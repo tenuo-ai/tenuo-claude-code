@@ -53,12 +53,25 @@ def parse_range_spec(spec: str) -> tuple:
     return lo_v, hi_v
 
 
+ABSENT = "absent"
+
+
+def is_absent(spec) -> bool:
+    """True for the `absent` rule: the call must leave this argument out."""
+    return isinstance(spec, str) and spec.strip() == ABSENT
+
+
 def make_constraint(spec: str, sandbox: str):
     """Constraint DSL -> tenuo constraint object."""
     from tenuo import (Cidr, Exact, NotOneOf, OneOf, Pattern, Range, Regex,
                        Subpath, UrlPattern)
-    from tenuo_core import Shlex  # core constraint type (mintable)
+    from tenuo_core import Not, Shlex, Wildcard  # core constraint types (mintable)
 
+    if is_absent(spec):
+        # Signed as an optional argument whose only admissible value is none:
+        # a call that omits it passes, a call that sends any value is refused.
+        # Only meaningful together with `_optional` (see mcp_capability_constraints).
+        return Not(Wildcard())
     spec = spec.replace("{sandbox}", sandbox)
     kind, _, rest = spec.partition(":")
     if kind == "subpath":
@@ -86,8 +99,22 @@ def make_constraint(spec: str, sandbox: str):
     raise SystemExit(
         f"Unknown constraint kind '{kind}' in '{spec}'. "
         "Valid kinds: subpath, shlex, regex, pattern, oneof, notoneof, exact, "
-        "range, urlpattern, cidr (or a WebFetch policy with domains/cidrs). "
+        "range, urlpattern, cidr, absent (MCP arguments only; or a WebFetch "
+        "policy with domains/cidrs). "
         "Syntax: <kind>:<value>, e.g. subpath:{sandbox} or cidr:10.0.0.0/8.")
+
+
+def mcp_capability_constraints(cons: dict, sandbox: str) -> dict:
+    """{arg: spec} from one mcp.enforce entry -> warrant constraints for its capability.
+
+    Arguments ruled `absent` are declared optional in the signed warrant, so the
+    authorizer accepts a call that leaves them out and refuses any value.
+    """
+    out = {a: make_constraint(spec, sandbox) for a, spec in cons.items()}
+    absent = sorted(a for a, spec in cons.items() if is_absent(spec))
+    if absent:
+        out["_optional"] = absent
+    return out
 
 
 def parse_ports(policy: dict) -> list[int] | None:

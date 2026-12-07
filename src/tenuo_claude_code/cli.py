@@ -77,6 +77,8 @@ from tenuo_claude_code.constraints import (
     _range_bound,
     parse_range_spec,
     make_constraint,
+    is_absent,
+    mcp_capability_constraints,
     parse_ports,
     make_web_constraints,
 )
@@ -795,12 +797,21 @@ def load_config() -> dict:
         if "web" in entry:
             make_web_constraints(entry["web"])
         elif "spec" in entry:
+            if is_absent(entry["spec"]):
+                raise SystemExit(f"enforce.{tool}: `absent` applies to MCP tool arguments only")
             make_constraint(entry["spec"], sandbox)
         if entry.get("exempt") is not None:
+            if is_absent(entry["exempt"]):
+                raise SystemExit(f"enforce.{tool}: `absent` cannot be an approval exemption")
             make_constraint(entry["exempt"], sandbox)
         if entry["cap"] in gated_names:
             gated_names.add(tool)
     for tool, parsed in mcp_enforce_entries(cfg).items():
+        for spec in (parsed.get("exempt_args") or {}).values():
+            if is_absent(spec):
+                raise SystemExit(f"mcp.enforce.{tool}: `absent` cannot be an approval exemption")
+        if parsed.get("approval") and any(is_absent(s) for s in parsed["constraints"].values()):
+            raise SystemExit(f"mcp.enforce.{tool}: `absent` cannot be combined with an approval gate yet")
         for spec in [*parsed["constraints"].values(), *(parsed.get("exempt_args") or {}).values()]:
             make_constraint(spec, sandbox)
         if parsed.get("approval"):
@@ -2181,7 +2192,7 @@ def enforced_capabilities(cfg: dict) -> dict:
         if cons and parsed.get("approval") and not use_cloud_trigger(cfg):
             continue  # local warrants cannot enforce a Cloud approval gate
         if cons:
-            caps[cap] = {a: make_constraint(spec, sandbox) for a, spec in cons.items()}
+            caps[cap] = mcp_capability_constraints(cons, sandbox)
         elif parsed.get("approval"):
             # `exempt_args` are the constrained argument values that skip a human
             # approval. Cloud trigger warrants wildcard the gated arg so the
@@ -2254,9 +2265,12 @@ def write_gateway(cfg: dict, enforced_caps: dict) -> None:
     tools, routes = {}, []
     for cap, cons in enforced_caps.items():
         tools[cap] = {"description": cap, "constraints": {}}
+        # `_optional` lists the warrant's optional (`absent`) arguments; it is a
+        # declaration, not a request field, and those arguments are not required.
+        optional = set(cons.get("_optional") or ())
         routes.append({"pattern": f"/verify/{cap}", "method": ["POST"], "tool": cap,
-                       "constraints": {f: {"from": "body", "path": f, "required": True}
-                                       for f in cons}})
+                       "constraints": {f: {"from": "body", "path": f, "required": f not in optional}
+                                       for f in cons if f != "_optional"}})
     for cap in audit.values():
         if cap in tools:
             continue
@@ -2272,9 +2286,11 @@ def write_gateway(cfg: dict, enforced_caps: dict) -> None:
             continue
         fields[REQUEST_FIELD] = None
         tools[cap] = {"description": cap, "constraints": {}}
+        # An `absent` argument is optional in the warrant: the route must not
+        # demand it, or a call that rightly leaves it out could never pass.
         routes.append({"pattern": f"/verify/{cap}", "method": ["POST"], "tool": cap,
-                       "constraints": {f: {"from": "body", "path": f, "required": True}
-                                       for f in fields}})
+                       "constraints": {f: {"from": "body", "path": f, "required": not is_absent(spec)}
+                                       for f, spec in fields.items()}})
     # Catch-all route /gate -> the granted "audit" or the ungranted "unlisted"
     # capability (declared as a tool either way so the route compiles).
     catchall = catchall_cap(cfg)
@@ -2360,11 +2376,26 @@ def auto_renew_enabled(cfg: dict) -> bool:
     return cfg.get("auto_renew", True) is not False
 
 
+def _granted_capabilities(warrant) -> dict:
+    """What a warrant grants, in the form the mint builder takes.
+
+    `Warrant.capabilities` omits which arguments are optional (`absent` rules),
+    so re-minting from it alone would make them required. Put `_optional` back.
+    """
+    caps = {}
+    for tool, fields in (warrant.capabilities or {}).items():
+        cons = dict(fields or {})
+        optional = sorted(warrant.optional_fields(tool))
+        if optional:
+            cons["_optional"] = optional
+        caps[tool] = cons
+    return caps
+
+
 def _capability_signature(warrant) -> str:
     """Canonical text of what a warrant grants, for an exact before/after check."""
-    caps = warrant.capabilities or {}
-    return json.dumps({tool: {field: repr(cons) for field, cons in (fields or {}).items()}
-                       for tool, fields in caps.items()}, sort_keys=True)
+    return json.dumps({tool: {field: repr(cons) for field, cons in fields.items()}
+                       for tool, fields in _granted_capabilities(warrant).items()}, sort_keys=True)
 
 
 def _warrant_seconds_left(warrant) -> float:
@@ -2571,7 +2602,7 @@ def renew_session_warrant_if_due(cfg: dict) -> str | None:
             old, issuer, holder = candidate
 
             builder = Warrant.mint_builder()
-            for tool, constraints in (old.capabilities or {}).items():
+            for tool, constraints in _granted_capabilities(old).items():
                 builder = builder.capability(tool, constraints)
             new = builder.holder(holder.public_key).ttl(ttl).mint(issuer)
             if _capability_signature(new) != _capability_signature(old):

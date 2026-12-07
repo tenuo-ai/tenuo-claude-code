@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import urllib.parse
 from .action_identity import bind_request, mcp_capability, validate_mcp_identity
+from .constraints import is_absent
 from .policy import governed_map, audit_map, mcp_enforce_entries, mcp_constraint_args, default_mode, catchall_cap
 
 
@@ -75,6 +76,8 @@ def resolve_tool(cfg: dict, tool_name: str, tool_input: dict):
         parsed = mcp_enforce[bare]
         args = {}
         for field, spec in mcp_constraint_args(bare, parsed).items():
+            if is_absent(spec) and field not in (tool_input or {}):
+                continue  # left out, as the rule requires; a sent value (even null) is checked
             val = (tool_input or {}).get(field)
             # Canonicalize symlinks only for path-scoped (subpath) args, so the
             # Territory we check matches the Map; never rewrite non-path values.
