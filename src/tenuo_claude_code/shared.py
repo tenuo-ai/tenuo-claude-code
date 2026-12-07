@@ -30,10 +30,30 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
-STORE = Path(os.environ.get("TENUO_SHARED_HOME", Path.home() / ".tenuo" / "shared")).expanduser().resolve()
+
+_OPERATION_ROOT: ContextVar[Path | None] = ContextVar("shared_operation_root", default=None)
+
+
+def store_root() -> Path:
+    """Resolve storage only when a shared-server operation needs it."""
+    root = _OPERATION_ROOT.get()
+    if root is not None:
+        return root
+    return Path(os.environ.get("TENUO_SHARED_HOME", Path.home() / ".tenuo" / "shared")).expanduser().resolve()
+
+
+@contextmanager
+def store_operation():
+    """Freeze the resolved root for this operation, including nested helpers."""
+    token = _OPERATION_ROOT.set(store_root())
+    try:
+        yield
+    finally:
+        _OPERATION_ROOT.reset(token)
 
 
 class SharedError(Exception):
@@ -45,7 +65,7 @@ def mutation_lock(identity: str):
     """Serialize CLI mutations without ever overwriting a live holder key."""
     import fcntl
 
-    path = STORE / ".locks" / hashlib.sha256(identity.encode()).hexdigest()
+    path = store_root() / ".locks" / hashlib.sha256(identity.encode()).hexdigest()
     _private_dirs(path)
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -71,7 +91,8 @@ def fingerprint(public_key_bytes: bytes) -> str:
 def _private_dirs(path: Path) -> None:
     """Create path's folders, keeping the store and everything under it to this user."""
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for folder in (STORE, *[p for p in path.parents if STORE in p.parents]):
+    root = store_root()
+    for folder in (root, *[p for p in path.parents if root in p.parents]):
         if folder.is_dir():
             os.chmod(folder, 0o700)
 
@@ -106,7 +127,7 @@ def _load_key(folder: Path, create: bool = False):
 def load(name: str) -> dict:
     validate_name(name)
     try:
-        return json.loads((STORE / name / "server.json").read_text())
+        return json.loads((store_root() / name / "server.json").read_text())
     except FileNotFoundError:
         raise SharedError(f"Nothing called {name!r} has been shared with you here. "
                           "Run `tenuo-claude shared list` to see what has.") from None
@@ -114,7 +135,7 @@ def load(name: str) -> dict:
 
 def save(name: str, state: dict) -> None:
     validate_name(name)
-    _write_private(STORE / name / "server.json", json.dumps(state, indent=2).encode())
+    _write_private(store_root() / name / "server.json", json.dumps(state, indent=2).encode())
 
 
 def validate_name(name: str) -> None:
@@ -123,9 +144,9 @@ def validate_name(name: str) -> None:
 
 
 def names() -> list[str]:
-    if not STORE.is_dir():
+    if not store_root().is_dir():
         return []
-    return sorted(p.name for p in STORE.iterdir() if (p / "server.json").exists())
+    return sorted(p.name for p in store_root().iterdir() if (p / "server.json").exists())
 
 
 # --- talking to the owner's server ----------------------------------------------------
@@ -170,7 +191,7 @@ def fetch(server: str, holder: str) -> dict:
 def suggest_name(server: str, offered: str | None) -> str:
     base = offered if isinstance(offered, str) and offered else urlsplit(server).hostname or "shared"
     name = re.sub(r"[^a-z0-9-]+", "-", base.lower()).strip("-")[:100] or "shared"
-    taken = {p.name for p in STORE.iterdir()} if STORE.exists() else set()
+    taken = {p.name for p in store_root().iterdir()} if store_root().exists() else set()
     candidate, n = name, 2
     while candidate in taken:
         candidate, n = f"{name}-{n}", n + 1
@@ -184,7 +205,7 @@ def pending_id(server: str, code: str) -> str:
 def pair(link: str, person: str, agent: str, out=print, *, allow_insecure_http=False) -> tuple[str, dict]:
     """Send this machine's new public key with the invitation code. Returns (folder name, state)."""
     server, code = parse_link(link, allow_insecure_http)
-    pending = STORE / ".pending" / pending_id(server, code)
+    pending = store_root() / ".pending" / pending_id(server, code)
     key = _load_key(pending, create=True)
     holder = _b64(key.public_key_bytes())
     state = {"server": server, "holder": holder, "pending": pending.name,
@@ -235,16 +256,16 @@ def finish(state: dict, body: dict) -> tuple[str, dict]:
     while True:
         name = suggest_name(state["server"], body.get("name"))
         try:
-            (STORE / name).mkdir(mode=0o700)
+            (store_root() / name).mkdir(mode=0o700)
             break
         except FileExistsError:
             continue
-    pending = STORE / ".pending" / state["pending"]
-    (STORE / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    pending = store_root() / ".pending" / state["pending"]
+    (store_root() / name).parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     state = {**state, "issuer": body["issuer"], "name": name}
     # Complete metadata before publishing the directory.
     _write_private(pending / "server.json", json.dumps(state).encode())
-    os.rename(pending, STORE / name)
+    os.rename(pending, store_root() / name)
     return name, state
 
 
@@ -285,10 +306,11 @@ def runner_command(name: str) -> list[str]:
 
 
 def claude_add_command(name: str, scope: str) -> list[str]:
-    env = ["-e", f"TENUO_SHARED_HOME={STORE}"] if "TENUO_SHARED_HOME" in os.environ else []
+    env = ["-e", f"TENUO_SHARED_HOME={store_root()}"] if "TENUO_SHARED_HOME" in os.environ else []
     return ["claude", "mcp", "add", "--scope", scope, name, *env, "--", *runner_command(name)]
 
 
+@store_operation()
 def add_to_claude(name: str, scope: str) -> bool:
     with mutation_lock(name):
         return _add_to_claude(name, scope)
@@ -312,7 +334,7 @@ def _add_to_claude(name: str, scope: str) -> bool:
     runner = command[command.index("--") + 1:]
     registration = {"scope": scope, "cwd": cwd, "config": config,
                     "entry": {"type": "stdio", "command": runner[0], "args": runner[1:],
-                              "env": {"TENUO_SHARED_HOME": str(STORE)} if "TENUO_SHARED_HOME" in os.environ else {}}}
+                              "env": {"TENUO_SHARED_HOME": str(store_root())} if "TENUO_SHARED_HOME" in os.environ else {}}}
     if registered_entry(name, registration) is not None:
         raise SharedError(f"Claude already has a server named {name!r} in this scope; it was not changed.")
     # Save before invoking Claude so an interruption cannot orphan an entry.
@@ -416,6 +438,7 @@ def create_proxy(state: dict, key, upstream):
     return proxy
 
 
+@store_operation()
 def serve(name: str) -> None:
     """Serve the owner's tools over stdio with real SDK authorization and signing."""
     import asyncio
@@ -424,7 +447,7 @@ def serve(name: str) -> None:
     from tenuo.mcp import SecureMCPClient
 
     state = load(name)
-    key = _load_key(STORE / name)
+    key = _load_key(store_root() / name)
     parse_link(state["server"] + "/#stored", state.get("allow_insecure_http", False))
 
     async def run():
@@ -437,6 +460,7 @@ def serve(name: str) -> None:
 
 
 # --- commands --------------------------------------------------------------------------
+@store_operation()
 def cmd_accept(args) -> int:
     try:
         server, code = parse_link(args.link, getattr(args, "allow_insecure_http", False))
@@ -456,7 +480,7 @@ def _cmd_accept(args) -> int:
         if insecure:
             print("Warning: HTTP does not authenticate the owner or protect tool data.", file=sys.stderr)
         folder = pending_id(server, code)
-        saved = STORE / ".pending" / folder / "state.json"
+        saved = store_root() / ".pending" / folder / "state.json"
         if saved.exists():  # running the same command again resumes the wait
             state = json.loads(saved.read_text())
             if fetch(server, state["holder"])["status"] == "unknown":
@@ -467,7 +491,7 @@ def _cmd_accept(args) -> int:
               f"{fingerprint(base64.b64decode(state['holder']))}.")
         body = wait_for_approval(state, args.wait)
         if body is None:
-            _write_private(STORE / ".pending" / folder / "state.json", json.dumps(state).encode())
+            _write_private(store_root() / ".pending" / folder / "state.json", json.dumps(state).encode())
             print("Still waiting. Run the same command again later to check.")
             return 1
         name, state = finish(state, body)
@@ -503,6 +527,7 @@ def _cmd_accept(args) -> int:
     return 0
 
 
+@store_operation()
 def cmd_shared(args) -> int:
     try:
         if args.shared_cmd == "remove":
@@ -527,7 +552,7 @@ def _cmd_shared(args) -> int:
         if args.shared_cmd == "remove":
             load(args.name)
             remove_from_claude(args.name)
-            shutil.rmtree(STORE / args.name)
+            shutil.rmtree(store_root() / args.name)
             print(f"✓ Deleted the key for {args.name!r} and removed its recorded registration, if any. "
                   "Manually installed entries must be removed manually.")
             return 0

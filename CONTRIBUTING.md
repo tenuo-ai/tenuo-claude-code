@@ -74,6 +74,31 @@ Release steps:
 3. Always publish brief release notes:
    `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes "<one short paragraph or a few bullets>"`.
 
+### Native authorizer checksum pins
+
+When changing `authorizer_runtime.DEFAULT_IMAGE`, update
+`src/tenuo_claude_code/authorizer_checksums.py` in the same PR. Record the release
+URL and the SHA-256 digest of every supported archive. Cross-check the release's
+`SHA256SUMS`, GitHub asset digests, and locally downloaded archive bytes; review
+release provenance before accepting new pins. Never populate pins automatically
+from runtime download metadata. Build the wheel and sdist and verify the checksum
+module is included in both.
+
+The native downloader verifies archive bytes before extraction and stages the
+binary on the destination filesystem before atomic replacement. Missing pins or
+a digest mismatch stop installation without a Cargo fallback. The exact platform
+archive pin is checked locally before any network request. Extraction and staging
+errors also stop installation without a Cargo fallback. Version overrides
+therefore need bundled pins too; there is no checksum bypass. Unsupported targets and remote download
+unavailability retain the existing Cargo source-build fallback, which is a
+separate crates.io trust path and is not covered by these archive pins. Existing
+binaries and explicitly supplied `TENUO_AUTHORIZER_BIN` paths are not retroactively
+verified; use `install-authorizer --force` to replace a managed binary.
+
+`tests/test_startup.py` checks each package module and CLI help in fresh Python
+processes, blocking network access, subprocesses, credential reads and filesystem
+mutations. Keep credential access and installation in explicit command paths.
+
 ## Policy templates
 
 Illustrative `tenuo.yaml` patterns for tool users live in

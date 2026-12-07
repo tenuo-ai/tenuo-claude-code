@@ -73,7 +73,7 @@ def _args(**over):
 @pytest.fixture
 def owner(tmp_path, monkeypatch):
     fake = FakeOwner()
-    monkeypatch.setattr(shared, "STORE", tmp_path / "shared")
+    monkeypatch.setenv("TENUO_SHARED_HOME", str(tmp_path / "shared"))
     monkeypatch.setattr(shared, "_http", fake)
     monkeypatch.setattr(shared.time, "sleep", lambda _s: None)
     return fake
@@ -95,8 +95,8 @@ def test_accept_pins_the_owner_key_and_keeps_the_key_private(owner, capsys):
     assert "shared add calendar --scope user" in out
     state = shared.load("calendar")
     assert state["issuer"] == base64.b64encode(bytes(owner.issuer.public_key_bytes())).decode()
-    folder = shared.STORE / "calendar"
-    for path in (shared.STORE, folder, folder / "key", folder / "server.json"):
+    folder = shared.store_root() / "calendar"
+    for path in (shared.store_root(), folder, folder / "key", folder / "server.json"):
         assert stat.S_IMODE(path.stat().st_mode) & 0o077 == 0, path
 
 
@@ -112,7 +112,7 @@ def test_declined_and_reused_codes_say_so(owner, capsys):
     owner.status = "declined"
     assert shared.cmd_accept(_args()) == 2
     assert "declined" in capsys.readouterr().out
-    shared.STORE.joinpath(".pending").rename(shared.STORE / "old")
+    shared.store_root().joinpath(".pending").rename(shared.store_root() / "old")
     assert shared.cmd_accept(_args()) == 2
     assert "isn't valid" in capsys.readouterr().out
 
@@ -132,13 +132,13 @@ def test_claude_command_names_server_before_env(monkeypatch):
     monkeypatch.setenv("TENUO_SHARED_HOME", "/tmp/x")
     command = shared.claude_add_command("calendar", "project")
     assert command[:6] == ["claude", "mcp", "add", "--scope", "project", "calendar"]
-    assert command[6:8] == ["-e", f"TENUO_SHARED_HOME={shared.STORE}"]
+    assert command[6:8] == ["-e", f"TENUO_SHARED_HOME={shared.store_root()}"]
     assert command[command.index("--") + 1:][-3:] == ["shared", "run", "calendar"]
 
 
 def test_names_are_unique_and_safe(owner, tmp_path):
-    (shared.STORE / "calendar").mkdir(parents=True)
-    (shared.STORE / "calendar" / "server.json").write_text("{}")
+    (shared.store_root() / "calendar").mkdir(parents=True)
+    (shared.store_root() / "calendar" / "server.json").write_text("{}")
     assert shared.suggest_name("http://h:1", "Calendar") == "calendar-2"
     assert shared.suggest_name("http://my.host:1", None) == "my-host"
 
@@ -153,7 +153,7 @@ def test_list_and_remove(owner, capsys):
     shared.cmd_shared(argparse.Namespace(shared_cmd="list"))
     assert "ended" in capsys.readouterr().out
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
-    assert not (shared.STORE / "calendar").exists()
+    assert not (shared.store_root() / "calendar").exists()
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
 
 
@@ -253,7 +253,7 @@ def test_changed_entry_retains_key(owner, tmp_path, monkeypatch):
     shared.save("calendar", state)
     monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: pytest.fail("must not remove changed entry"))
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
-    assert (shared.STORE / "calendar" / "key").exists()
+    assert (shared.store_root() / "calendar" / "key").exists()
 
 
 def test_concurrent_pairing_is_rejected_without_replacing_key(owner):
@@ -308,7 +308,7 @@ def test_remove_failure_retains_key(owner, tmp_path, monkeypatch):
     monkeypatch.setattr(shared.shutil, "which", lambda _: "/mock/claude")
     monkeypatch.setattr(shared.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a[0], 1))
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
-    assert (shared.STORE / "calendar" / "key").exists()
+    assert (shared.store_root() / "calendar" / "key").exists()
 
 
 def test_accept_registration_blocks_concurrent_removal(owner, monkeypatch):
@@ -320,7 +320,7 @@ def test_accept_registration_blocks_concurrent_removal(owner, monkeypatch):
     def run(command, **kwargs):
         assert command[1:3] == ["mcp", "add"]
         assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 2
-        assert (shared.STORE / "calendar" / "key").exists()
+        assert (shared.store_root() / "calendar" / "key").exists()
         return subprocess.CompletedProcess(command, 0)
 
     monkeypatch.setattr(shared.subprocess, "run", run)
@@ -372,4 +372,37 @@ def test_user_remove_works_after_original_directory_is_deleted(owner, tmp_path, 
 
     monkeypatch.setattr(shared.subprocess, "run", run)
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
-    assert not (shared.STORE / "calendar" / "key").exists()
+    assert not (shared.store_root() / "calendar" / "key").exists()
+
+
+def test_remove_keeps_locked_store_when_symlink_changes(monkeypatch, tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        (root / "calendar").mkdir(parents=True)
+        (root / "calendar" / "key").write_text("test key")
+        (root / "calendar" / "server.json").write_text("{}")
+    link = tmp_path / "current"
+    link.symlink_to(first, target_is_directory=True)
+    monkeypatch.setenv("TENUO_SHARED_HOME", str(link))
+    def remove(name):
+        assert (first / ".locks").is_dir()
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+    monkeypatch.setattr(shared, "remove_from_claude", remove)
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
+    assert not (first / "calendar").exists()
+    assert (second / "calendar" / "key").read_text() == "test key"
+    assert shared.store_root() == second
+
+
+def test_nested_operations_keep_root_and_reset_on_error(monkeypatch, tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("TENUO_SHARED_HOME", str(first))
+    with pytest.raises(RuntimeError, match="stop"):
+        with shared.store_operation():
+            monkeypatch.setenv("TENUO_SHARED_HOME", str(second))
+            with shared.store_operation():
+                assert shared.store_root() == first
+            assert shared.store_root() == first
+            raise RuntimeError("stop")
+    assert shared.store_root() == second
