@@ -373,3 +373,36 @@ def test_user_remove_works_after_original_directory_is_deleted(owner, tmp_path, 
     monkeypatch.setattr(shared.subprocess, "run", run)
     assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
     assert not (shared.store_root() / "calendar" / "key").exists()
+
+
+def test_remove_keeps_locked_store_when_symlink_changes(monkeypatch, tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for root in (first, second):
+        (root / "calendar").mkdir(parents=True)
+        (root / "calendar" / "key").write_text("test key")
+        (root / "calendar" / "server.json").write_text("{}")
+    link = tmp_path / "current"
+    link.symlink_to(first, target_is_directory=True)
+    monkeypatch.setenv("TENUO_SHARED_HOME", str(link))
+    def remove(name):
+        assert (first / ".locks").is_dir()
+        link.unlink()
+        link.symlink_to(second, target_is_directory=True)
+    monkeypatch.setattr(shared, "remove_from_claude", remove)
+    assert shared.cmd_shared(argparse.Namespace(shared_cmd="remove", name="calendar")) == 0
+    assert not (first / "calendar").exists()
+    assert (second / "calendar" / "key").read_text() == "test key"
+    assert shared.store_root() == second
+
+
+def test_nested_operations_keep_root_and_reset_on_error(monkeypatch, tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    monkeypatch.setenv("TENUO_SHARED_HOME", str(first))
+    with pytest.raises(RuntimeError, match="stop"):
+        with shared.store_operation():
+            monkeypatch.setenv("TENUO_SHARED_HOME", str(second))
+            with shared.store_operation():
+                assert shared.store_root() == first
+            assert shared.store_root() == first
+            raise RuntimeError("stop")
+    assert shared.store_root() == second

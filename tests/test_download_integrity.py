@@ -30,8 +30,6 @@ def download(monkeypatch, tmp_path, request):
     monkeypatch.setattr(art, "managed_binary_path", lambda: dest)
     monkeypatch.setattr(art, "platform_triple", lambda: triple)
     monkeypatch.setattr(art, "AUTHORIZER_SHA256", {"v0.3.10": {name: hashlib.sha256(data).hexdigest()}})
-    monkeypatch.setattr(art, "_github_release_assets", lambda tag: [
-        {"name": name, "browser_download_url": "https://untrusted.invalid/asset"}])
     downloader = Mock(side_effect=lambda url, path: path.write_bytes(data))
     monkeypatch.setattr(art, "_download_url", downloader)
     fallback = Mock(side_effect=AssertionError("must not fall back"))
@@ -72,18 +70,19 @@ def test_missing_pin_fails_before_download(download, monkeypatch, pins):
 
 
 @pytest.mark.parametrize("stage", ["extract", "chmod", "replace"])
-def test_install_failure_preserves_binary(download, monkeypatch, stage):
+@pytest.mark.parametrize("error", [OSError, FileNotFoundError, RuntimeError])
+def test_install_failure_preserves_binary(download, monkeypatch, stage, error):
     dest, _, _, _ = download
     def fail(*args, **kw):
-        raise OSError("simulated failure")
+        raise error("simulated failure")
     if stage == "extract":
         monkeypatch.setattr(art, "_extract_executable", fail)
     elif stage == "chmod":
         monkeypatch.setattr(art.Path, "chmod", fail)
     else:
         monkeypatch.setattr(art.os, "replace", fail)
-    with pytest.raises(OSError, match="simulated"):
-        art.download_release_binary()
+    with pytest.raises(error, match="simulated"):
+        art.install_authorizer(force=True)
     assert dest.read_bytes() == b"existing binary"
     assert list(dest.parent.iterdir()) == [dest]
 
@@ -110,11 +109,43 @@ def test_interrupted_download_preserves_binary(download, monkeypatch):
     assert dest.read_bytes() == b"existing binary"
 
 
-def test_unpinned_asset_name_is_rejected(download, monkeypatch):
-    dest, downloader, fallback, _ = download
-    monkeypatch.setattr(art, "_pick_release_asset", lambda *args: {"name": "../tenuo-authorizer"})
+def test_only_sidecar_pin_is_rejected(download, monkeypatch):
+    dest, downloader, fallback, name = download
+    monkeypatch.setattr(art, "AUTHORIZER_SHA256", {"v0.3.10": {name + ".sha256": "0" * 64}})
     with pytest.raises(SystemExit, match="No valid bundled SHA-256"):
         art.install_authorizer(force=True)
     downloader.assert_not_called()
+    fallback.assert_not_called()
+    assert dest.read_bytes() == b"existing binary"
+
+
+@pytest.mark.parametrize("reason", ["unsupported", "network"])
+def test_unavailable_prebuilt_can_use_cargo(download, monkeypatch, reason):
+    import urllib.error
+    dest, downloader, fallback, _ = download
+    fallback.side_effect = None
+    fallback.return_value = dest
+    if reason == "unsupported":
+        monkeypatch.setattr(art, "platform_triple", lambda: "riscv64-unknown-linux-gnu")
+    else:
+        downloader.side_effect = urllib.error.URLError("offline")
+    assert art.install_authorizer(force=True) == dest
+    fallback.assert_called_once()
+
+
+def test_verified_archive_without_executable_does_not_fall_back(download, monkeypatch):
+    dest, downloader, fallback, name = download
+    stream = io.BytesIO()
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("README", "no executable")
+    else:
+        with tarfile.open(fileobj=stream, mode="w:gz"):
+            pass
+    data = stream.getvalue()
+    monkeypatch.setattr(art, "AUTHORIZER_SHA256", {"v0.3.10": {name: hashlib.sha256(data).hexdigest()}})
+    downloader.side_effect = lambda url, path: path.write_bytes(data)
+    with pytest.raises(RuntimeError, match="no tenuo-authorizer"):
+        art.install_authorizer(force=True)
     fallback.assert_not_called()
     assert dest.read_bytes() == b"existing binary"

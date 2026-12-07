@@ -38,6 +38,9 @@ os._Environ.__getitem__ = getitem
 sys.addaudithook(audit)
 try:
     module = importlib.import_module(sys.argv[1])
+except SystemExit as exc:
+    raise AssertionError("SystemExit during import") from exc
+try:
     if len(sys.argv) > 2:
         sys.argv = ["tenuo", *sys.argv[2:]]
         module.main()
@@ -85,3 +88,11 @@ def test_shared_storage_is_resolved_at_use(monkeypatch, tmp_path):
     assert shared.store_root() == tmp_path / "second"
     assert not (tmp_path / "first").exists()
     assert not (tmp_path / "second").exists()
+
+
+@pytest.mark.parametrize("args", [[], ["--help"]])
+def test_guard_rejects_exit_during_import(monkeypatch, tmp_path, args):
+    (tmp_path / "exits_on_import.py").write_text("import sys\nsys.exit(0)\n")
+    monkeypatch.setattr(sys.modules[__name__], "PACKAGE", tmp_path / "unused")
+    with pytest.raises(AssertionError, match="SystemExit during import"):
+        run_guard("exits_on_import", args, tmp_path)

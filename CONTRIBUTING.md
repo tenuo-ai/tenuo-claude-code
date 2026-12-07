@@ -86,9 +86,11 @@ module is included in both.
 
 The native downloader verifies archive bytes before extraction and stages the
 binary on the destination filesystem before atomic replacement. Missing pins or
-a digest mismatch stop installation without a Cargo fallback. Version overrides
-therefore need bundled pins too; there is no checksum bypass. Ordinary download
-unavailability retains the existing Cargo source-build fallback, which is a
+a digest mismatch stop installation without a Cargo fallback. The exact platform
+archive pin is checked locally before any network request. Extraction and staging
+errors also stop installation without a Cargo fallback. Version overrides
+therefore need bundled pins too; there is no checksum bypass. Unsupported targets and remote download
+unavailability retain the existing Cargo source-build fallback, which is a
 separate crates.io trust path and is not covered by these archive pins. Existing
 binaries and explicitly supplied `TENUO_AUTHORIZER_BIN` paths are not retroactively
 verified; use `install-authorizer --force` to replace a managed binary.

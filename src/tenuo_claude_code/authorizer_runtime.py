@@ -200,31 +200,7 @@ def platform_triple() -> str:
         return f"{arch}-unknown-linux-gnu"
     if system == "windows":
         return f"{arch}-pc-windows-msvc"
-    raise RuntimeError(f"unsupported platform: {system}/{machine}")
-
-
-def _github_release_assets(tag: str) -> list[dict]:
-    url = f"https://api.github.com/repos/{RELEASE_REPO}/releases/tags/{tag}"
-    headers = {"Accept": "application/vnd.github+json"}
-    # Authenticate only the fixed GitHub API endpoint, never asset downloads or
-    # their redirects. Shared CI egress quickly exhausts anonymous API limits.
-    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    with _urlopen(req) as resp:
-        data = json.loads(resp.read().decode())
-    return data.get("assets") or []
-
-
-def _pick_release_asset(assets: list[dict], triple: str) -> dict | None:
-    for asset in assets:
-        name = asset.get("name") or ""
-        if "tenuo-authorizer" not in name:
-            continue
-        if triple in name:
-            return asset
-    return None
+    raise AuthorizerDownloadUnavailable(f"unsupported platform: {system}/{machine}")
 
 
 def _extract_executable(archive: Path, dest: Path) -> None:
@@ -248,6 +224,10 @@ def _extract_executable(archive: Path, dest: Path) -> None:
         shutil.copy2(archive, dest)
 
 
+class AuthorizerDownloadUnavailable(RuntimeError):
+    """No remote prebuilt is available; a source build may be attempted."""
+
+
 class AuthorizerIntegrityError(RuntimeError):
     """A download cannot be trusted; never retry it through another installer."""
 
@@ -263,12 +243,15 @@ def download_release_binary(image: str = DEFAULT_IMAGE) -> Path:
             "to a release that pins this version."
         )
     triple = platform_triple()
-    asset = _pick_release_asset(_github_release_assets(tag), triple)
-    if asset is None:
-        raise FileNotFoundError(
-            f"no prebuilt tenuo-authorizer for {triple} in {RELEASE_REPO} release {tag}"
-        )
-    name = asset.get("name", "")
+    supported = {
+        "aarch64-apple-darwin", "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-msvc",
+    }
+    if triple not in supported:
+        raise AuthorizerDownloadUnavailable(f"no prebuilt authorizer for {triple}")
+    suffix = "zip" if triple.endswith("windows-msvc") else "tar.gz"
+    name = f"tenuo-authorizer-{tag}-{triple}.{suffix}"
     expected = pins.get(name)
     if not expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
         raise AuthorizerIntegrityError(f"No valid bundled SHA-256 for authorizer asset {name!r}")
@@ -277,7 +260,10 @@ def download_release_binary(image: str = DEFAULT_IMAGE) -> Path:
     url = f"https://github.com/{RELEASE_REPO}/releases/download/{tag}/{name}"
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / name
-        _download_url(url, archive)
+        try:
+            _download_url(url, archive)
+        except urllib.error.URLError as exc:
+            raise AuthorizerDownloadUnavailable(str(exc)) from exc
         digest = hashlib.sha256()
         with archive.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -334,7 +320,7 @@ def install_authorizer(image: str = DEFAULT_IMAGE, *, force: bool = False) -> Pa
         return download_release_binary(image)
     except AuthorizerIntegrityError as exc:
         raise SystemExit(str(exc)) from exc
-    except (urllib.error.URLError, FileNotFoundError, RuntimeError) as exc:
+    except AuthorizerDownloadUnavailable as exc:
         print(f"Prebuilt download unavailable ({exc}).")
     return install_via_cargo(image)
 

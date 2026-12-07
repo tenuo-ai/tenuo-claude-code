@@ -30,13 +30,30 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
 
+_OPERATION_ROOT: ContextVar[Path | None] = ContextVar("shared_operation_root", default=None)
+
+
 def store_root() -> Path:
     """Resolve storage only when a shared-server operation needs it."""
+    root = _OPERATION_ROOT.get()
+    if root is not None:
+        return root
     return Path(os.environ.get("TENUO_SHARED_HOME", Path.home() / ".tenuo" / "shared")).expanduser().resolve()
+
+
+@contextmanager
+def store_operation():
+    """Freeze the resolved root for this operation, including nested helpers."""
+    token = _OPERATION_ROOT.set(store_root())
+    try:
+        yield
+    finally:
+        _OPERATION_ROOT.reset(token)
 
 
 class SharedError(Exception):
@@ -293,6 +310,7 @@ def claude_add_command(name: str, scope: str) -> list[str]:
     return ["claude", "mcp", "add", "--scope", scope, name, *env, "--", *runner_command(name)]
 
 
+@store_operation()
 def add_to_claude(name: str, scope: str) -> bool:
     with mutation_lock(name):
         return _add_to_claude(name, scope)
@@ -420,6 +438,7 @@ def create_proxy(state: dict, key, upstream):
     return proxy
 
 
+@store_operation()
 def serve(name: str) -> None:
     """Serve the owner's tools over stdio with real SDK authorization and signing."""
     import asyncio
@@ -441,6 +460,7 @@ def serve(name: str) -> None:
 
 
 # --- commands --------------------------------------------------------------------------
+@store_operation()
 def cmd_accept(args) -> int:
     try:
         server, code = parse_link(args.link, getattr(args, "allow_insecure_http", False))
@@ -507,6 +527,7 @@ def _cmd_accept(args) -> int:
     return 0
 
 
+@store_operation()
 def cmd_shared(args) -> int:
     try:
         if args.shared_cmd == "remove":
