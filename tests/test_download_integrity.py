@@ -1,6 +1,7 @@
 """Downloaded code must be authenticated before extraction or replacement."""
 import hashlib
 import io
+import re
 import tarfile
 import zipfile
 from unittest.mock import Mock
@@ -94,7 +95,7 @@ def test_default_release_has_pins_for_all_supported_archives():
                    "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu",
                    "x86_64-pc-windows-msvc"):
         suffix = "zip" if "windows" in triple else "tar.gz"
-        assert len(pins[f"tenuo-authorizer-{art.release_tag()}-{triple}.{suffix}"]) == 64
+        assert re.fullmatch(r"[0-9a-f]{64}", pins[f"tenuo-authorizer-{art.release_tag()}-{triple}.{suffix}"])
 
 
 
@@ -147,5 +148,16 @@ def test_verified_archive_without_executable_does_not_fall_back(download, monkey
     downloader.side_effect = lambda url, path: path.write_bytes(data)
     with pytest.raises(RuntimeError, match="no tenuo-authorizer"):
         art.install_authorizer(force=True)
+    fallback.assert_not_called()
+    assert dest.read_bytes() == b"existing binary"
+
+
+@pytest.mark.parametrize("digest", ["g" * 64, "A" * 64, "0" * 63, "0" * 65])
+def test_malformed_pin_stops_before_download(download, monkeypatch, digest):
+    dest, downloader, fallback, name = download
+    monkeypatch.setattr(art, "AUTHORIZER_SHA256", {"v0.3.10": {name: digest}})
+    with pytest.raises(SystemExit, match="No valid bundled SHA-256"):
+        art.install_authorizer(force=True)
+    downloader.assert_not_called()
     fallback.assert_not_called()
     assert dest.read_bytes() == b"existing binary"
