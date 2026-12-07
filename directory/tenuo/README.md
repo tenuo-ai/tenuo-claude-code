@@ -44,3 +44,11 @@ Installing this plugin does not limit, block or log anything. Tenuo acts only in
 - A second edition of this plugin, installed from the project's own repository, adds hooks that keep a set-up project governed when its settings file is missing, and a status line at session start. Use one edition or the other: `claude plugin install tenuo --marketplace tenuo-ai/tenuo-claude-code`.
 
 Documentation, troubleshooting and source: [tenuo-ai/tenuo-claude-code](https://github.com/tenuo-ai/tenuo-claude-code#readme). Questions and bugs: [GitHub issues](https://github.com/tenuo-ai/tenuo-claude-code/issues). License: Apache-2.0.
+
+## Versions and CLI upgrades
+
+Plugin version **0.8.1** aligns with the Python CLI release. Installing or updating
+the plugin does not upgrade an existing CLI. `/tenuo:setup` checks for CLI 0.8.1
+or newer and offers an approved upgrade through the existing uv or pipx tool
+installation. It preserves newer versions and leaves development and managed
+installations with their owners. The native authorizer remains version 0.3.10.
