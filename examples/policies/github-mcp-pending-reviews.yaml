@@ -1,0 +1,29 @@
+# GitHub MCP: the agent may open a pending pull request review and comment on it,
+# but never submit or delete a review.
+# `pull_request_review_write` with `method: create` submits the review when
+# `event` is set, so `event` must be absent, not only `method` limited.
+# Needs tenuo-claude-code 0.8.2 or newer. Local mode. Works with any MCP client
+# through `tenuo-claude mcp-proxy`: see "Proxy only" in README.md in this folder.
+
+name: github-pending-reviews
+
+mode: enforce
+default: deny
+
+allow:                       # GitHub tools used as they are; add the ones you need
+  - mcp__github__get_me
+  - mcp__github__pull_request_read
+  - mcp__github__add_comment_to_pending_review
+
+mcp:
+  server: github
+  downstream:
+    command: docker
+    args: [run, -i, --rm, -e, GITHUB_PERSONAL_ACCESS_TOKEN, ghcr.io/github/github-mcp-server]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+  enforce:
+    pull_request_review_write:
+      args:
+        method: "exact:create"
+        event: "absent"
