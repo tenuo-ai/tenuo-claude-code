@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
@@ -10,7 +11,6 @@ import shutil
 import signal
 import socket
 import ssl
-import stat
 import subprocess
 import tarfile
 import tempfile
@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Callable
 
 import certifi
+
+from .authorizer_checksums import AUTHORIZER_SHA256
 
 DEFAULT_IMAGE = "tenuo/authorizer:0.3.10"
 DEFAULT_AUTHORIZER_PORT = 9090
@@ -246,25 +248,50 @@ def _extract_executable(archive: Path, dest: Path) -> None:
         shutil.copy2(archive, dest)
 
 
+class AuthorizerIntegrityError(RuntimeError):
+    """A download cannot be trusted; never retry it through another installer."""
+
+
 def download_release_binary(image: str = DEFAULT_IMAGE) -> Path:
-    """Download a prebuilt ``tenuo-authorizer`` from the tenuo core GitHub release."""
+    """Verify the archive against bundled pins, then atomically install it."""
     dest = managed_binary_path()
-    dest.parent.mkdir(parents=True, exist_ok=True)
     tag = release_tag(image)
+    pins = AUTHORIZER_SHA256.get(tag)
+    if not pins:
+        raise AuthorizerIntegrityError(
+            f"No bundled authorizer checksums for {tag}; upgrade tenuo-claude-code "
+            "to a release that pins this version."
+        )
     triple = platform_triple()
     asset = _pick_release_asset(_github_release_assets(tag), triple)
     if asset is None:
         raise FileNotFoundError(
             f"no prebuilt tenuo-authorizer for {triple} in {RELEASE_REPO} release {tag}"
         )
+    name = asset.get("name", "")
+    expected = pins.get(name)
+    if not expected or not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise AuthorizerIntegrityError(f"No valid bundled SHA-256 for authorizer asset {name!r}")
+    # Do not trust a download URL supplied by remote metadata. The selected
+    # name must be pinned, and the initial URL stays in our release namespace.
+    url = f"https://github.com/{RELEASE_REPO}/releases/download/{tag}/{name}"
     with tempfile.TemporaryDirectory() as tmp:
-        archive = Path(tmp) / asset["name"]
-        _download_url(asset["browser_download_url"], archive)
-        if archive.name == dest.name or not archive.name.endswith((".tar.gz", ".tgz", ".zip")):
-            shutil.copy2(archive, dest)
-        else:
-            _extract_executable(archive, dest)
-    dest.chmod(dest.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        archive = Path(tmp) / name
+        _download_url(url, archive)
+        digest = hashlib.sha256()
+        with archive.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        if digest.hexdigest() != expected:
+            raise AuthorizerIntegrityError(f"SHA-256 mismatch for {name}; refusing installation")
+        # Stage on the destination filesystem so replacement is atomic. Never
+        # truncate the working binary, even if extraction or chmod fails.
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".authorizer-", dir=dest.parent) as staging:
+            candidate = Path(staging) / dest.name
+            _extract_executable(archive, candidate)
+            candidate.chmod(0o755)
+            os.replace(candidate, dest)
     return dest
 
 
@@ -305,6 +332,8 @@ def install_authorizer(image: str = DEFAULT_IMAGE, *, force: bool = False) -> Pa
     try:
         print(f"Downloading tenuo-authorizer {pinned}…")
         return download_release_binary(image)
+    except AuthorizerIntegrityError as exc:
+        raise SystemExit(str(exc)) from exc
     except (urllib.error.URLError, FileNotFoundError, RuntimeError) as exc:
         print(f"Prebuilt download unavailable ({exc}).")
     return install_via_cargo(image)
