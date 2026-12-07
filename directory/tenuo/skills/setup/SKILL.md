@@ -40,7 +40,7 @@ If the user did not type `/tenuo:setup` themselves, first say in two or three li
 
 ## CLI version check and upgrades
 
-This plugin is version **0.8.1** and expects CLI **0.8.1 or newer**. Plugin
+This plugin is version **0.8.2** and expects CLI **0.8.1 or newer**. Plugin
 updates do not upgrade an already installed Python CLI.
 
 Use the version reported by `<cli> --version` in the steps above. A version check that fails for a reason other than command-not-found

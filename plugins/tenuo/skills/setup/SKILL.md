@@ -162,7 +162,7 @@ policy exists, and bootstrap. An upgrade requires its own approval.
 
 ## CLI version check and upgrades
 
-This plugin is version **0.8.1** and expects CLI **0.8.1 or newer**. Plugin
+This plugin is version **0.8.2** and expects CLI **0.8.1 or newer**. Plugin
 updates do not upgrade an already installed Python CLI.
 
 For an existing governed project, run the plugin launcher with `--version`.
