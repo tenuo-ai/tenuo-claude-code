@@ -11,6 +11,10 @@ def to_wire_constraint(spec: str, sandbox: str):
     Emits the wire form the trigger API expects (server maps these to
     tenuo-core constraint type IDs).
     """
+    if isinstance(spec, str) and spec.strip() == "absent":
+        raise SystemExit(
+            "`absent` is not supported with Tenuo Cloud yet; use it in local mode, "
+            "or constrain the argument's values instead")
     spec = spec.replace("{sandbox}", sandbox)
     kind, _, rest = spec.partition(":")
     if kind == "subpath":

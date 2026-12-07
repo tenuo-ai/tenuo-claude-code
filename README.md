@@ -502,6 +502,7 @@ A denied call returns an MCP error result (`isError: true`) naming the refused c
 | `range:min,max` | any tool | Value in numeric range |
 | `urlpattern:url` | any tool | Value matches URL glob |
 | `cidr:n/m` | any tool | Value in IP range |
+| `absent` | MCP tool arguments | The call must leave this argument out; any value is refused |
 
 `{sandbox}` expands to the directory in `sandbox:`. You can point `subpath:` at any path. Tools unlisted aren't individually governed; they're caught by `default`.
 
@@ -510,6 +511,20 @@ For internal egress, `WebFetch` also accepts `cidrs:` (e.g., `cidrs: ["10.0.0.0/
 **Command tools.** `Bash`, `PowerShell`, and `Monitor` execute commands independently; govern each in `enforce:`. Use `shlex` for POSIX (Bash/Monitor) and `pattern`/`regex` for PowerShell (different dialect).
 
 **MCP arguments.** Under `mcp.enforce:`, a bare constraint targets `path`. Use `arg: NAME` for other arguments, and `args: {NAME: constraint, …}` for multiple constraints.
+
+An argument named in a rule must be present in the call, except under `absent`, where it must be missing. Use `absent` for an optional argument that turns a harmless call into a different action. For example, GitHub's `pull_request_review_write` with `method: create` submits the review when `event` is set. This allows only pending reviews:
+
+```yaml
+mcp:
+  server: github
+  enforce:
+    pull_request_review_write:
+      args:
+        method: "exact:create"
+        event: "absent"
+```
+
+`absent` works in local mode. It can't be used as an approval exemption or alongside an approval gate, and Cloud-issued warrants don't support it yet.
 
 **Three lists, plus two switches.**
 - **`enforce:`** constrained (blocked if constraint fails)
