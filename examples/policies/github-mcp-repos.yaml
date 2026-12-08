@@ -1,0 +1,35 @@
+# GitHub MCP limited to chosen repositories of one owner.
+# Allows: reads in acme/api and acme/web (files, issues, PRs, commits, branches).
+# Denies: every other owner or repository, writes, forks, and the search_* tools
+# (a free-text query can name any repository, so search can't be limited this way).
+# issue_read is limited to methods that stay in the issue's own repository:
+# sub-issues and parent issues can live in other repositories.
+# Needs tenuo-claude-code 0.8.3 or newer. Local mode. Works with any MCP client
+# through `tenuo-claude mcp-proxy`:
+# see "Proxy only" in README.md in this folder.
+
+name: github-repos
+
+mode: enforce
+default: deny
+
+allow:
+  - mcp__github__get_me
+
+mcp:
+  server: github
+  downstream:
+    command: docker
+    args: [run, -i, --rm, -e, GITHUB_PERSONAL_ACCESS_TOKEN, ghcr.io/github/github-mcp-server]
+    env:
+      GITHUB_PERSONAL_ACCESS_TOKEN: "${GITHUB_TOKEN}"
+  enforce:
+    # One line per tool. Use "pattern:service-*" for a naming pattern.
+    get_file_contents:  {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    list_issues:        {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    issue_read:         {args: {owner: "exact:acme", repo: "oneof:api,web", method: "oneof:get,get_comments,get_labels"}}
+    list_pull_requests: {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    pull_request_read:  {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    list_commits:       {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    get_commit:         {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    list_branches:      {args: {owner: "exact:acme", repo: "oneof:api,web"}}
