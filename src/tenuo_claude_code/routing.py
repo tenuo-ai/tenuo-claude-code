@@ -23,6 +23,28 @@ def mcp_tool_name(tool_name: str) -> str | None:
     return parts[2] if len(parts) == 3 and parts[2] else None
 
 
+def reject_case_aliases(tool_input: dict, governed) -> None:
+    """Refuse a key that matches a governed argument except for letter case.
+
+    Some MCP servers decode arguments case-insensitively (Go's encoding/json and
+    mapstructure do), so `Event` would reach the server as `event` while the
+    policy checked the literal key. The comparison uses Unicode case folding,
+    which also covers folds such as the Kelvin sign and long s.
+    """
+    groups: dict[str, set[str]] = {}
+    for g in governed:
+        groups.setdefault(str(g).casefold(), set()).add(str(g))
+    for key in (tool_input or {}):
+        names = groups.get(str(key).casefold())
+        # A policy naming two case variants is refused on load; if one gets here
+        # anyway, no member of that group can be trusted to mean one argument.
+        if names is not None and (key not in names or len(names) > 1):
+            name = sorted(names)[0]
+            raise ValueError(
+                f"argument '{key}' differs from the governed argument '{name}' only in "
+                "letter case; refused")
+
+
 def resolve_tool(cfg: dict, tool_name: str, tool_input: dict):
     """Map a Claude tool call to (tenuo_tool, route, sign_args, body, governed).
 
@@ -74,6 +96,8 @@ def resolve_tool(cfg: dict, tool_name: str, tool_input: dict):
         bare = tool_name
     if bare is not None and bare in mcp_enforce:
         parsed = mcp_enforce[bare]
+        reject_case_aliases(tool_input, [*mcp_constraint_args(bare, parsed),
+                                         *(parsed.get("exempt_args") or {})])
         args = {}
         for field, spec in mcp_constraint_args(bare, parsed).items():
             if is_absent(spec) and field not in (tool_input or {}):

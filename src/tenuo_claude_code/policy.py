@@ -209,6 +209,21 @@ def _mcp_constraints_from_spec(raw: dict) -> dict:
     return {}
 
 
+def _reject_case_collisions(names) -> None:
+    """Refuse a policy that names two arguments differing only in letter case.
+
+    A server that matches argument names case-insensitively treats them as one
+    argument, so the policy would say two different things about it.
+    """
+    seen: dict[str, str] = {}
+    for name in dict.fromkeys(str(n) for n in names):
+        other = seen.setdefault(name.casefold(), name)
+        if other != name:
+            raise SystemExit(
+                f"mcp.enforce: arguments '{other}' and '{name}' differ only in letter case; "
+                "name each argument once")
+
+
 def parse_mcp_enforce_spec(spec) -> dict:
     """Parse one ``mcp.enforce`` entry into named-arg constraints + approval.
 
@@ -236,6 +251,7 @@ def parse_mcp_enforce_spec(spec) -> dict:
     if isinstance(raw.get("exempt"), dict):
         exempt_args = raw["exempt"]
     constraints = _mcp_constraints_from_spec(raw)
+    _reject_case_collisions([*constraints, *(exempt_args or {})])
     if not constraints and not approval:
         raise SystemExit(
             f"Invalid mcp.enforce entry {raw!r}: need a constraint string, an "
