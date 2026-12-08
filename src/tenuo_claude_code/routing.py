@@ -31,10 +31,15 @@ def reject_case_aliases(tool_input: dict, governed) -> None:
     policy checked the literal key. The comparison uses Unicode case folding,
     which also covers folds such as the Kelvin sign and long s.
     """
-    folded = {str(g).casefold(): g for g in governed}
+    groups: dict[str, set[str]] = {}
+    for g in governed:
+        groups.setdefault(str(g).casefold(), set()).add(str(g))
     for key in (tool_input or {}):
-        name = folded.get(str(key).casefold())
-        if name is not None and key != name:
+        names = groups.get(str(key).casefold())
+        # A policy naming two case variants is refused on load; if one gets here
+        # anyway, no member of that group can be trusted to mean one argument.
+        if names is not None and (key not in names or len(names) > 1):
+            name = sorted(names)[0]
             raise ValueError(
                 f"argument '{key}' differs from the governed argument '{name}' only in "
                 "letter case; refused")

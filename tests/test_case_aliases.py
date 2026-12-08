@@ -62,3 +62,29 @@ def test_authorize_call_denies_case_alias(make_cfg, monkeypatch):
         review_cfg(make_cfg), TOOL, {"method": "create", "Event": "APPROVE"}, None, {})
     assert allowed is False and governed is True
     assert "letter case" in reason
+
+
+@pytest.mark.parametrize("args", [
+    {"event": "absent", "Event": "exact:APPROVE"},
+    {"Event": "exact:APPROVE", "event": "absent"},
+    {"key": "exact:a", "\u212aey": "exact:b"},
+])
+def test_policy_with_case_colliding_args_is_rejected(args):
+    from tenuo_claude_code.policy import parse_mcp_enforce_spec
+    with pytest.raises(SystemExit, match="differ only in letter case"):
+        parse_mcp_enforce_spec({"args": args})
+
+
+def test_policy_collision_between_constraint_and_exemption_is_rejected():
+    from tenuo_claude_code.policy import parse_mcp_enforce_spec
+    with pytest.raises(SystemExit, match="differ only in letter case"):
+        parse_mcp_enforce_spec({"args": {"repo": "exact:a"},
+                                "approval": {"threshold": 1, "exempt": {"Repo": "exact:a"}}})
+
+
+@pytest.mark.parametrize("order", [("event", "Event"), ("Event", "event")])
+@pytest.mark.parametrize("key", ["event", "Event", "EVENT"])
+def test_runtime_refuses_every_member_of_a_colliding_group(order, key):
+    from tenuo_claude_code.routing import reject_case_aliases
+    with pytest.raises(ValueError, match="letter case"):
+        reject_case_aliases({key: "APPROVE"}, list(order))
