@@ -162,7 +162,7 @@ policy exists, and bootstrap. An upgrade requires its own approval.
 
 ## CLI version check and upgrades
 
-This plugin is version **0.8.2** and expects CLI **0.8.1 or newer**. Plugin
+This plugin is version **0.8.3** and expects CLI **0.8.3 or newer**. Plugin
 updates do not upgrade an already installed Python CLI.
 
 For an existing governed project, run the plugin launcher with `--version`.
@@ -172,12 +172,13 @@ refuses to run a project-local copy, ask the user to run that version check in
 their own terminal; do not execute or replace it automatically.
 
 Compare semantic versions numerically (for example, 0.10.0 is newer than
-0.8.1). Keep stable 0.8.1 or newer installations; never downgrade them. Treat
+0.8.3). Keep stable 0.8.3 or newer installations; never downgrade them. Treat
 prerelease, development, editable or unparseable versions as requiring the user's
 review, not permission to replace their installation.
 
-For an older stable CLI, explain that 0.8.1 adds verified native downloads and
-startup safeguards, and offer an upgrade before continuing setup. Ask which
+For an older stable CLI, explain that 0.8.3 checks MCP argument names more
+strictly and 0.8.1 added verified native downloads and startup safeguards,
+and offer an upgrade before continuing setup. Ask which
 installer owns that CLI if it is not already known. If needed, the user can
 approve `uv tool list` and `uv tool dir --bin`, or `pipx list`, to identify the
 installation. Do not upgrade a different copy merely because it has the same
@@ -188,7 +189,7 @@ and administrator-managed deployments stay with their owner or administrator.
 With approval, run `uv tool upgrade tenuo-claude-code` for a uv tool installation,
 or `pipx upgrade tenuo-claude-code` for a pipx installation. Do not switch
 installers or install a second copy. Then repeat `--version` using the same CLI
-path. Continue only after confirming a stable version of at least 0.8.1. If the
+path. Continue only after confirming a stable version of at least 0.8.3. If the
 user declines, the upgrade fails, or the old version remains, report that setup
 has paused without changing the project's policy or wiring. Do not bypass an
 enforcement denial; give the command to the user for their own terminal.

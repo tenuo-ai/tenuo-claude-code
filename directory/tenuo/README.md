@@ -47,8 +47,8 @@ Documentation, troubleshooting and source: [tenuo-ai/tenuo-claude-code](https://
 
 ## Versions and CLI upgrades
 
-Plugin version **0.8.2** aligns with the Python CLI release. Installing or updating
-the plugin does not upgrade an existing CLI. `/tenuo:setup` checks for CLI 0.8.1
+Plugin version **0.8.3** aligns with the Python CLI release. Installing or updating
+the plugin does not upgrade an existing CLI. `/tenuo:setup` checks for CLI 0.8.3
 or newer and offers an approved upgrade through the existing uv or pipx tool
 installation. It preserves newer versions and leaves development and managed
 installations with their owners. The native authorizer remains version 0.3.10.
