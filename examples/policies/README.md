@@ -13,6 +13,8 @@ then tune sandbox paths, domains, and tool lists.
 | [github-mcp-repos.yaml](github-mcp-repos.yaml) | GitHub MCP limited to chosen repositories (proxy only) |
 | [github-mcp-pending-reviews.yaml](github-mcp-pending-reviews.yaml) | GitHub MCP may open pending reviews, never submit or delete (proxy only) |
 
+The GitHub templates need tenuo-claude-code 0.8.3 or newer.
+
 Minimal starter (no subagents/MCP): [tenuo.yaml.example](../../templates/tenuo.yaml.example).
 
 Full reference project with tour fixtures: [demo/](../../demo/).

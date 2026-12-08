@@ -2,7 +2,10 @@
 # Allows: reads in acme/api and acme/web (files, issues, PRs, commits, branches).
 # Denies: every other owner or repository, writes, forks, and the search_* tools
 # (a free-text query can name any repository, so search can't be limited this way).
-# Local mode. Works with any MCP client through `tenuo-claude mcp-proxy`:
+# issue_read is limited to methods that stay in the issue's own repository:
+# sub-issues and parent issues can live in other repositories.
+# Needs tenuo-claude-code 0.8.3 or newer. Local mode. Works with any MCP client
+# through `tenuo-claude mcp-proxy`:
 # see "Proxy only" in README.md in this folder.
 
 name: github-repos
@@ -24,7 +27,7 @@ mcp:
     # One line per tool. Use "pattern:service-*" for a naming pattern.
     get_file_contents:  {args: {owner: "exact:acme", repo: "oneof:api,web"}}
     list_issues:        {args: {owner: "exact:acme", repo: "oneof:api,web"}}
-    issue_read:         {args: {owner: "exact:acme", repo: "oneof:api,web"}}
+    issue_read:         {args: {owner: "exact:acme", repo: "oneof:api,web", method: "oneof:get,get_comments,get_labels"}}
     list_pull_requests: {args: {owner: "exact:acme", repo: "oneof:api,web"}}
     pull_request_read:  {args: {owner: "exact:acme", repo: "oneof:api,web"}}
     list_commits:       {args: {owner: "exact:acme", repo: "oneof:api,web"}}
